@@ -1,0 +1,291 @@
+#version 450
+
+// ===========================================================================
+// window_sweep.comp — 1D frame-window sweep (CBF sub-step aware).
+//
+// Layout contract with vulkan/vk_turbo_search.hpp (std430, 16-byte aligned):
+//
+//   binding 0 WorldHeaderGPU { vec4 meta; vec4 extras; }
+//       meta   = (objectCount, triggerCount, levelLength, candidateCount)
+//       extras = (floorY, gravity, cellSize, reserved)
+//   binding 1 SimObjectGPU[N]
+//       rect    = (x, y, w, h)
+//       params0 = (slopeBaseY, slopeRise, hazardRadius, rotationDeg)
+//       params1 = (modeNew, speedNew, orbType, padType)
+//       params2 = (portalType, kind, flags, hazardShape)   kind/flags as uints
+//   binding 2 SnapshotGPU[N]
+//       pos   = (x, y, vx, vy)
+//       state = (mode, speed, gravity|mini packed, reserved)
+//       meta  = (tick, timeWarp, onGround|held packed, reserved)
+//   binding 3 CandidateGPU[N]
+//       setup = (snapshotIdx, stepA, deltaA, subAlphaA)
+//       extra = (horizonTicks, downFlag, player2Flag, reserved)
+//       seed  = (buttonsAtEdge, heldBefore, id, reserved)
+//   binding 4 ResultGPU[N]
+//       survived = (survived, deathTick, finalX, finalY)
+//       finalVy  = (finalVy, onGround, mode, reserved)
+//
+// Broad-phase approximation with exact GD 2.2081 constants. Every survivor and
+// every boundary neighbour is re-verified bit-exactly on the CPU.
+// ===========================================================================
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct WorldHeaderGPU { vec4 meta; vec4 extras; };
+struct SimObjectGPU   { vec4 rect; vec4 params0; vec4 params1; vec4 params2; };
+struct SnapshotGPU    { vec4 pos; vec4 state; vec4 meta; };
+struct CandidateGPU   { vec4 setup; vec4 extra; vec4 seed; };
+struct ResultGPU      { vec4 survived; vec4 finalVy; };
+
+layout(std430, binding = 0) readonly  buffer WorldBuf      { WorldHeaderGPU header; };
+layout(std430, binding = 1) readonly  buffer ObjectsBuf    { SimObjectGPU objs[]; };
+layout(std430, binding = 2) readonly  buffer SnapshotsBuf  { SnapshotGPU snaps[]; };
+layout(std430, binding = 3) readonly  buffer CandidatesBuf { CandidateGPU cands[]; };
+layout(std430, binding = 4) writeonly buffer ResultsBuf    { ResultGPU results[]; };
+
+const float GRAVITY     = 0.9581990242004395;
+const float JUMP_CUBE   = 11.180031776428223;
+const float JUMP_ROBOT  = 11.180031776428223;
+const float JUMP_UFO    = 8.40000057220459;
+const float SHIP_THRUST = 0.800000011920929;
+const float SPEED_BASE  = 5.7700018882751465;
+
+const uint KIND_SOLID   = 0u;
+const uint KIND_SLOPE   = 1u;
+const uint KIND_HAZARD  = 2u;
+const uint KIND_ORB     = 3u;
+const uint KIND_PAD     = 4u;
+const uint KIND_PORTAL  = 5u;
+
+const float kSpeedTab[5] = float[5](
+    0.7850000262260437 * 5.7700018882751465,
+    0.9000000357627869 * 5.7700018882751465,
+    1.1100000143051147 * 5.7700018882751465,
+    1.3350000381469727 * 5.7700018882751465,
+    1.6649999618530273 * 5.7700018882751465);
+
+float speedUnits(uint speed) { return kSpeedTab[min(speed, 4u)]; }
+
+bool aabbOverlap(vec4 a, vec4 b) {
+    vec2 amin = a.xy - a.zw * 0.5;
+    vec2 amax = a.xy + a.zw * 0.5;
+    vec2 bmin = b.xy - b.zw * 0.5;
+    vec2 bmax = b.xy + b.zw * 0.5;
+    return !(amax.x < bmin.x || bmax.x < amin.x || amax.y < bmin.y || bmax.y < amin.y);
+}
+
+bool pointInTriangle(vec2 p, vec2 a, vec2 b, vec2 c) {
+    float d1 = (p.x - a.x) * (b.y - a.y) - (b.x - a.x) * (p.y - a.y);
+    float d2 = (p.x - b.x) * (c.y - b.y) - (c.x - b.x) * (p.y - b.y);
+    float d3 = (p.x - c.x) * (a.y - c.y) - (a.x - c.x) * (p.y - c.y);
+    bool neg = (d1 < 0.0) || (d2 < 0.0) || (d3 < 0.0);
+    bool pos = (d1 > 0.0) || (d2 > 0.0) || (d3 > 0.0);
+    return !(neg && pos);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint candidateCount = uint(header.meta.w);
+    if (idx >= candidateCount) return;
+
+    CandidateGPU cand = cands[idx];
+    SnapshotGPU snap = snaps[uint(cand.setup.x)];
+
+    vec2 pos        = snap.pos.xy;
+    float vy        = snap.pos.w;
+    uint mode       = uint(snap.state.x);
+    uint speed      = uint(snap.state.y);
+    bool gravityFlip= (uint(snap.state.z) & 1u) != 0u;
+    bool mini       = (uint(snap.state.z) & 2u) != 0u;
+    uint tickBase   = uint(snap.meta.x);
+    float timeWarp  = max(snap.meta.y, 0.02);
+    bool onGround   = (uint(snap.meta.z) & 1u) != 0u;
+    bool heldP1     = (uint(cand.seed.y) & 1u) != 0u;
+    bool heldP2     = (uint(snap.meta.z) & 2u) != 0u;
+
+    float gsign     = gravityFlip ? -1.0 : 1.0;
+    float halfP     = mini ? 9.0 : 15.0;
+
+    int edgeTick = int(cand.setup.y) + int(cand.setup.z);
+    float subAlpha   = cand.setup.w;
+    uint horizon     = uint(max(cand.extra.x, 1.0));
+    bool edgeDown    = cand.extra.y > 0.5;
+    bool edgeP2      = cand.extra.z > 0.5;
+
+    bool survived  = true;
+    uint deathTick = 0u;
+    bool completed = false;
+
+    float floorY = header.extras.x;
+
+    for (uint i = 0u; i < horizon; ++i) {
+        uint t = tickBase + i;
+
+        // --- edge injection (fires once at the shifted tick) -----------------
+        bool pressed = false;
+        if (int(t) == edgeTick) {
+            if (edgeP2) { pressed = edgeDown && !heldP2; heldP2 = edgeDown; }
+            else        { pressed = edgeDown && !heldP1; heldP1 = edgeDown; }
+        }
+        bool holdNow = edgeP2 ? heldP2 : heldP1;
+
+        // --- kinematic integration ------------------------------------------
+        float spd = speedUnits(speed) * timeWarp;
+        pos.x += spd;
+
+        if (mode == 0u) { // Cube
+            if (pressed && onGround) { vy = gsign * JUMP_CUBE; onGround = false; }
+            vy -= GRAVITY * gsign * timeWarp;
+            pos.y += vy;
+        } else if (mode == 1u) { // Ship
+            vy += (holdNow ? gsign * SHIP_THRUST * 2.5 : 0.0) * timeWarp;
+            vy -= GRAVITY * gsign * 0.55 * timeWarp;
+            vy = clamp(vy, -18.0, 18.0);
+            pos.y += vy;
+        } else if (mode == 2u) { // Ball
+            if (pressed && onGround) { gsign = -gsign; onGround = false; }
+            vy -= GRAVITY * gsign * timeWarp;
+            pos.y += vy;
+        } else if (mode == 3u) { // UFO
+            if (pressed) { vy = gsign * JUMP_UFO; onGround = false; }
+            vy -= GRAVITY * gsign * 0.6 * timeWarp;
+            pos.y += vy;
+        } else if (mode == 4u) { // Wave
+            float slope = mini ? 2.0 : 1.0;
+            vy = (holdNow ? -1.0 : 1.0) * gsign * spd * slope * 0.5;
+            pos.y += vy;
+        } else if (mode == 5u) { // Robot
+            if (pressed && onGround) { vy = gsign * JUMP_ROBOT * 0.8; onGround = false; }
+            vy -= GRAVITY * gsign * timeWarp;
+            pos.y += vy;
+        } else if (mode == 6u) { // Spider
+            if (pressed && onGround) { gsign = -gsign; onGround = false; }
+            vy -= GRAVITY * gsign * timeWarp;
+            pos.y += vy;
+        } else { // Swing
+            vy += (holdNow ? gsign * 2.2 : -gsign * 2.2) * GRAVITY * timeWarp;
+            vy = clamp(vy, -14.0, 14.0);
+            pos.y += vy;
+        }
+
+        // --- broad-phase object scan (objects are X-sorted) ------------------
+        bool landedThisTick = false;
+        for (uint oi = 0u; oi < uint(header.meta.x); ++oi) {
+            SimObjectGPU o = objs[oi];
+            float oLeft  = o.rect.x - o.rect.z * 0.5;
+            float oRight = o.rect.x + o.rect.z * 0.5;
+            if (oRight < pos.x - 240.0) continue;
+            if (oLeft  > pos.x + 240.0) break;
+
+            uint kind   = uint(o.params2.y);
+            uint flags  = uint(o.params2.z);
+            if ((flags & 1u) == 0u) continue;   // not collidable / toggled off
+
+            vec4 playerBox = vec4(pos, halfP * 1.7, halfP * 1.7);
+
+            if (kind == KIND_SOLID) {
+                if (!aabbOverlap(playerBox, o.rect)) continue;
+                float top    = o.rect.y + o.rect.w * 0.5;
+                float bottom = o.rect.y - o.rect.w * 0.5;
+
+                bool landed = false;
+                if (gsign > 0.0) {
+                    if (vy <= 0.0 && pos.y > top) {
+                        pos.y = top + halfP * 0.85;
+                        vy = 0.0;
+                        onGround = true;
+                        landed = true;
+                    }
+                } else {
+                    if (vy >= 0.0 && pos.y < bottom) {
+                        pos.y = bottom - halfP * 0.85;
+                        vy = 0.0;
+                        onGround = true;
+                        landed = true;
+                    }
+                }
+                if (!landed && (mode == 1u || mode == 3u || mode == 4u || mode == 7u)) {
+                    // Flying modes die on hard body overlap.
+                    survived = false; deathTick = t; break;
+                }
+                landedThisTick = landedThisTick || landed;
+            } else if (kind == KIND_SLOPE) {
+                float left = oLeft;
+                float r = clamp((pos.x - left) / max(o.rect.z, 1e-3), 0.0, 1.0);
+                float sy = o.params0.x + o.params0.y * r;
+                float feet = pos.y - gsign * halfP * 0.85;
+                if (gsign > 0.0 && feet <= sy && feet > sy - 90.0 && vy <= 0.0) {
+                    pos.y = sy + gsign * halfP * 0.85;
+                    vy = 0.0;
+                    onGround = true;
+                    landedThisTick = true;
+                }
+            } else if (kind == KIND_HAZARD) {
+                if (!aabbOverlap(playerBox, o.rect)) continue;
+                uint shape = uint(o.params2.w);
+                if (shape == 0u) {
+                    float bw = o.rect.z * 0.5;
+                    float bh = o.rect.w;
+                    float by = o.rect.y - bh * 0.5;
+                    vec2 a = vec2(o.rect.x - bw, by);
+                    vec2 b = vec2(o.rect.x + bw, by);
+                    vec2 c = vec2(o.rect.x, by + bh);
+                    if (pointInTriangle(pos, a, b, c)) { survived = false; deathTick = t; break; }
+                } else if (shape == 1u) {
+                    float rad = o.params0.z > 0.0 ? o.params0.z : o.rect.z * 0.5;
+                    if (distance(pos, o.rect.xy) <= rad) { survived = false; deathTick = t; break; }
+                } else {
+                    survived = false; deathTick = t; break;
+                }
+            } else if (kind == KIND_PORTAL) {
+                if (!aabbOverlap(playerBox, o.rect)) continue;
+                uint pt = uint(o.params2.x);
+                if (pt == 0u) {          // mode portal
+                    mode = uint(o.params1.x);
+                    if (mode != 0u) onGround = false;
+                } else if (pt == 2u) {   // speed portal
+                    speed = uint(o.params1.y);
+                } else if (pt == 3u) {   // gravity portal
+                    bool wantFlip = o.params0.w > 0.5;
+                    if (wantFlip != gravityFlip) { gravityFlip = wantFlip; gsign = gravityFlip ? -1.0 : 1.0; }
+                }
+            } else if (kind == KIND_ORB) {
+                if (!pressed) continue;
+                if (!aabbOverlap(playerBox, o.rect)) continue;
+                uint ot = uint(o.params1.z);
+                if (ot <= 2u) { vy = gsign * JUMP_CUBE * (ot == 2u ? 1.35 : 1.0); onGround = false; }
+                else if (ot == 3u) { gravityFlip = !gravityFlip; gsign = -gsign; vy = gsign * 6.0; }
+                else if (ot == 5u) { vy = gsign * JUMP_CUBE * 1.5; }
+            } else if (kind == KIND_PAD) {
+                if (!aabbOverlap(playerBox, o.rect)) continue;
+                uint pt = uint(o.params1.w);
+                if (pt == 3u) { gravityFlip = !gravityFlip; gsign = -gsign; vy = gsign * 9.0; }
+                else { vy = gsign * JUMP_CUBE * (pt == 2u ? 1.75 : 1.4); }
+                onGround = false;
+            }
+        }
+
+        if (!survived) break;
+
+        if (!landedThisTick && pos.y > floorY + halfP + 1.0) {
+            // A previous ground contact is no longer supported.
+            onGround = false;
+        }
+
+        // Safety floor at the level base line.
+        float minY = floorY + halfP * 0.85;
+        if (gsign > 0.0 && pos.y < minY) {
+            pos.y = minY;
+            if (vy < 0.0) vy = 0.0;
+            onGround = true;
+        }
+
+        if (pos.x >= header.meta.z) { completed = true; break; }
+    }
+
+    ResultGPU res;
+    res.survived = vec4((survived || completed) ? 1.0 : 0.0,
+                        float(deathTick), pos.x, pos.y);
+    res.finalVy = vec4(vy, onGround ? 1.0 : 0.0, float(mode), 0.0);
+    results[idx] = res;
+}
