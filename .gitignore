@@ -1,0 +1,8 @@
+build/
+build-*/
+dist/
+*.geode
+*.o
+*.obj
+.cache/
+__pycache__/

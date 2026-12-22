@@ -1,0 +1,174 @@
+#version 450
+
+// ===========================================================================
+// pair_sweep.comp — 2D joint (deltaA, deltaB) sweep for dependent pairs.
+//
+// Identical buffers to window_sweep.comp (see its header for the layout
+// contract), but each candidate owns one (deltaA, deltaB) grid cell of a pair
+// and injects BOTH edges (A then B) inside the same replay window. The CPU
+// additionally applies O(1) row pruning before uploading, so dead deltaA rows
+// never reach the GPU.
+// ===========================================================================
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct WorldHeaderGPU { vec4 meta; vec4 extras; };
+struct SimObjectGPU   { vec4 rect; vec4 params0; vec4 params1; vec4 params2; };
+struct SnapshotGPU    { vec4 pos; vec4 state; vec4 meta; };
+struct CandidateGPU   { vec4 setup; vec4 extra; vec4 seed; };
+struct ResultGPU      { vec4 survived; vec4 finalVy; };
+
+layout(std430, binding = 0) readonly  buffer WorldBuf      { WorldHeaderGPU header; };
+layout(std430, binding = 1) readonly  buffer ObjectsBuf    { SimObjectGPU objs[]; };
+layout(std430, binding = 2) readonly  buffer SnapshotsBuf  { SnapshotGPU snaps[]; };
+layout(std430, binding = 3) readonly  buffer CandidatesBuf { CandidateGPU cands[]; };
+layout(std430, binding = 4) writeonly buffer ResultsBuf    { ResultGPU results[]; };
+
+const float GRAVITY    = 0.9581990242004395;
+const float JUMP_CUBE  = 11.180031776428223;
+const float SPEED_BASE = 5.7700018882751465;
+
+const float kSpeedTab[5] = float[5](
+    0.7850000262260437 * 5.7700018882751465,
+    0.9000000357627869 * 5.7700018882751465,
+    1.1100000143051147 * 5.7700018882751465,
+    1.3350000381469727 * 5.7700018882751465,
+    1.6649999618530273 * 5.7700018882751465);
+
+float speedUnits(uint speed) { return kSpeedTab[min(speed, 4u)]; }
+
+bool aabbOverlap(vec4 a, vec4 b) {
+    vec2 amin = a.xy - a.zw * 0.5;
+    vec2 amax = a.xy + a.zw * 0.5;
+    vec2 bmin = b.xy - b.zw * 0.5;
+    vec2 bmax = b.xy + b.zw * 0.5;
+    return !(amax.x < bmin.x || bmax.x < amin.x || amax.y < bmin.y || bmax.y < amin.y);
+}
+
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= uint(header.meta.w)) return;
+
+    CandidateGPU cand = cands[idx];
+    SnapshotGPU snap = snaps[uint(cand.setup.x)];
+
+    vec2 pos         = snap.pos.xy;
+    float vy         = snap.pos.w;
+    uint mode        = uint(snap.state.x);
+    uint speed       = uint(snap.state.y);
+    bool gravityFlip = (uint(snap.state.z) & 1u) != 0u;
+    bool mini        = (uint(snap.state.z) & 2u) != 0u;
+    uint tickBase    = uint(snap.meta.x);
+    float timeWarp   = max(snap.meta.y, 0.02);
+    bool onGround    = (uint(snap.meta.z) & 1u) != 0u;
+    bool heldP1      = (uint(cand.seed.y) & 1u) != 0u;
+    bool heldP2      = (uint(cand.seed.y) & 2u) != 0u;
+
+    float gsign = gravityFlip ? -1.0 : 1.0;
+    float halfP = mini ? 9.0 : 15.0;
+    float floorY = header.extras.x;
+
+    int edgeA = int(cand.setup.y) + int(cand.setup.z);
+    int edgeB = int(cand.extra.x) + int(cand.extra.y);
+    uint horizon  = uint(max(cand.extra.w, 1.0));
+    bool downA    = cand.seed.x > 0.5;
+    bool downB    = cand.seed.y >= 0.0 && cand.extra.z > 0.5;
+
+    bool survived  = true;
+    uint deathTick = 0u;
+    bool completed = false;
+
+    for (uint i = 0u; i < horizon; ++i) {
+        uint t = tickBase + i;
+
+        bool pressed = false;
+        if (int(t) == edgeA) { pressed = downA && !heldP1; heldP1 = downA; }
+        if (int(t) == edgeB) {
+            bool wasHeld = heldP2;
+            heldP2 = downB;
+            pressed = pressed || (downB && !wasHeld);
+        }
+        bool holdNow = heldP1 || heldP2;
+
+        float spd = speedUnits(speed) * timeWarp;
+        pos.x += spd;
+
+        if (mode == 0u) {
+            if (pressed && onGround) { vy = gsign * JUMP_CUBE; onGround = false; }
+            vy -= GRAVITY * gsign * timeWarp;
+            pos.y += vy;
+        } else if (mode == 4u) {
+            vy = (holdNow ? -1.0 : 1.0) * gsign * spd * (mini ? 1.0 : 0.5);
+            pos.y += vy;
+        } else if (mode == 1u) {
+            vy += (holdNow ? gsign * 2.0 : -gsign * 2.0) * timeWarp;
+            vy = clamp(vy, -18.0, 18.0);
+            pos.y += vy;
+        } else {
+            vy -= GRAVITY * gsign * timeWarp;
+            pos.y += vy;
+        }
+
+        bool landedThisTick = false;
+        for (uint oi = 0u; oi < uint(header.meta.x); ++oi) {
+            SimObjectGPU o = objs[oi];
+            float oLeft  = o.rect.x - o.rect.z * 0.5;
+            float oRight = o.rect.x + o.rect.z * 0.5;
+            if (oRight < pos.x - 240.0) continue;
+            if (oLeft  > pos.x + 240.0) break;
+
+            uint kind  = uint(o.params2.y);
+            uint flags = uint(o.params2.z);
+            if ((flags & 1u) == 0u) continue;
+
+            vec4 playerBox = vec4(pos, halfP * 1.7, halfP * 1.7);
+
+            if (kind == 0u) { // solid
+                if (!aabbOverlap(playerBox, o.rect)) continue;
+                float top = o.rect.y + o.rect.w * 0.5;
+                if (gsign > 0.0 && vy <= 0.0 && pos.y > top) {
+                    pos.y = top + halfP * 0.85;
+                    vy = 0.0;
+                    onGround = true;
+                    landedThisTick = true;
+                } else if (mode == 1u || mode == 3u || mode == 4u || mode == 7u) {
+                    survived = false; deathTick = t; break;
+                }
+            } else if (kind == 1u) { // slope
+                float r = clamp((pos.x - oLeft) / max(o.rect.z, 1e-3), 0.0, 1.0);
+                float sy = o.params0.x + o.params0.y * r;
+                float feet = pos.y - gsign * halfP * 0.85;
+                if (gsign > 0.0 && feet <= sy && feet > sy - 90.0 && vy <= 0.0) {
+                    pos.y = sy + gsign * halfP * 0.85;
+                    vy = 0.0;
+                    onGround = true;
+                    landedThisTick = true;
+                }
+            } else if (kind == 2u) { // hazard (broad AABB approximation)
+                if (!aabbOverlap(playerBox, o.rect)) continue;
+                vec2 c = o.rect.xy;
+                if (abs(pos.x - c.x) < o.rect.z * 0.25 && abs(pos.y - c.y) < o.rect.w * 0.35) {
+                    survived = false; deathTick = t; break;
+                }
+            }
+        }
+
+        if (!survived) break;
+        if (!landedThisTick && pos.y > floorY + halfP + 1.0) onGround = false;
+
+        float minY = floorY + halfP * 0.85;
+        if (gsign > 0.0 && pos.y < minY) {
+            pos.y = minY;
+            if (vy < 0.0) vy = 0.0;
+            onGround = true;
+        }
+
+        if (pos.x >= header.meta.z) { completed = true; break; }
+    }
+
+    ResultGPU res;
+    res.survived = vec4((survived || completed) ? 1.0 : 0.0,
+                        float(deathTick), pos.x, pos.y);
+    res.finalVy = vec4(vy, onGround ? 1.0 : 0.0, float(mode), 0.0);
+    results[idx] = res;
+}

@@ -1,0 +1,233 @@
+{
+  "geode": "5.11.2",
+  "gd": {
+    "win": "2.2081"
+  },
+  "id": "fwa.frame-window-analyzer",
+  "name": "Frame Window Analyzer",
+  "version": "v1.0.0",
+  "developer": "FWA Team",
+  "description": "Automated Frame Window & CBF Sub-FP Counter, Dependent Pair Search, Vulkan Turbo Acceleration, Multi-Bot Macro Loader, and Autonomous Pathfinder.",
+  "repository": "https://github.com/fwa-team/frame-window-analyzer",
+  "issues": {
+    "info": "Attach the exported JSON/CSV report and the macro file when reporting counting discrepancies."
+  },
+  "dependencies": {
+    "geode.node-ids": ">=v1.0.0"
+  },
+  "settings": {
+    "safe-mode": {
+      "name": "Safe Mode",
+      "description": "Isolates stats, leaderboards and progress while the analyzer/playback touches an attempt.",
+      "type": "bool",
+      "default": true
+    },
+    "auto-reset": {
+      "name": "Auto Reset",
+      "description": "Automatically reset the level when a counted macro dies before completion.",
+      "type": "bool",
+      "default": false
+    },
+    "cbf-subdivisions": {
+      "name": "CBF Subdivisions",
+      "description": "Custom-preset CBF sub-intervals per 1/240s tick (1-128). Presets override this unless the preset is Custom.",
+      "type": "int",
+      "default": 64,
+      "min": 1,
+      "max": 128
+    },
+    "visual-fps": {
+      "name": "Visual FPS",
+      "description": "Refresh rate used to convert CBF tick widths into visual frames.",
+      "type": "float",
+      "default": 240.0,
+      "min": 60.0,
+      "max": 1000.0
+    },
+    "max-window-sweep": {
+      "name": "Max Window Sweep (ticks)",
+      "description": "How far before/after the nominal input tick the frame-window sweep searches.",
+      "type": "int",
+      "default": 30,
+      "min": 5,
+      "max": 120
+    },
+    "enable-dependent-pairs": {
+      "name": "Dependent Pair Search",
+      "description": "Enable the coupled click-pair analysis engine.",
+      "type": "bool",
+      "default": true
+    },
+    "max-pair-gap-ticks": {
+      "name": "Max Pair Gap (ticks)",
+      "description": "Maximum temporal distance between two inputs for dependent pair discovery.",
+      "type": "int",
+      "default": 180,
+      "min": 10,
+      "max": 600
+    },
+    "vulkan-turbo": {
+      "name": "Vulkan Turbo",
+      "description": "Use the Vulkan compute backend for sweeps (always CPU bit-exact verified).",
+      "type": "bool",
+      "default": true
+    },
+    "beam-width": {
+      "name": "Pathfinder Beam Width",
+      "description": "Beam width of the APT-style autonomous pathfinder.",
+      "type": "int",
+      "default": 150,
+      "min": 32,
+      "max": 2000
+    },
+    "thread-count": {
+      "name": "Thread Count",
+      "description": "Worker thread count (0 = auto physical cores).",
+      "type": "int",
+      "default": 0,
+      "min": 0,
+      "max": 64
+    },
+    "show-overlay-after-count": {
+      "name": "Show Overlay After Count",
+      "description": "Automatically display the post-count overlay when counting finishes.",
+      "type": "bool",
+      "default": true
+    },
+    "overlay-corner": {
+      "name": "Overlay Corner",
+      "description": "Corner the HUD summary card is docked to.",
+      "type": "string",
+      "default": "top-right"
+    },
+    "counting-preset": {
+      "name": "Counting Precision Preset",
+      "description": "Fast / Standard / NaN Precision / Ultra Sub-FP. Editing any counting slider switches this to Custom.",
+      "type": "string",
+      "default": "standard",
+      "options": [
+        "fast",
+        "standard",
+        "nan",
+        "ultra",
+        "custom"
+      ]
+    },
+    "auto-use-pathfinded": {
+      "name": "Auto-Use & Count After Pathfinder",
+      "description": "When a pathfinder solve finishes, promote the in-memory solution to the active macro and immediately run the selected counting preset.",
+      "type": "bool",
+      "default": true
+    },
+    "hitborders-enabled": {
+      "name": "Hitborders Projection",
+      "description": "Show the 4-colour collision projection (F8 toggles, F1 menu controls).",
+      "type": "bool",
+      "default": false
+    },
+    "hitborders-opacity": {
+      "name": "Hitborders Background Dim",
+      "description": "0 = gameplay fully visible, 100 = only the projection on a dark plate.",
+      "type": "int",
+      "default": 45,
+      "min": 0,
+      "max": 100
+    },
+    "nan-precision-sigma": {
+      "name": "NaN Precision Sigma0 (ms)",
+      "description": "Human execution jitter used by the NaN Precision model (default 6.5 ms).",
+      "type": "float",
+      "default": 6.5,
+      "min": 0.5,
+      "max": 200.0
+    },
+    "video-resolution": {
+      "name": "Render Resolution",
+      "description": "Output resolution for the Render Video page.",
+      "type": "string",
+      "default": "1080p",
+      "options": [
+        "1080p",
+        "1440p",
+        "4k"
+      ]
+    },
+    "video-fps": {
+      "name": "Render Frame Rate",
+      "description": "Output frame rate for the Render Video page.",
+      "type": "int",
+      "default": 60,
+      "min": 60,
+      "max": 120
+    },
+    "video-hitborders-mode": {
+      "name": "Hitborders Video Mode",
+      "description": "Off / Overlay on Gameplay / Full Showcase (intro -> gameplay+HUD -> hitborders replay).",
+      "type": "string",
+      "default": "full",
+      "options": [
+        "off",
+        "overlay",
+        "full"
+      ]
+    },
+    "video-use-nvenc": {
+      "name": "Use h264_nvenc",
+      "description": "Hardware H.264 encoding when an NVIDIA GPU is present; falls back to libx264.",
+      "type": "bool",
+      "default": false
+    },
+    "macro-tps": {
+      "name": "Macro TPS",
+      "description": "Rate the loaded / pathfinded macro is interpreted at (60-24000). Stock GD is 240.",
+      "type": "float",
+      "default": 240.0,
+      "min": 60.0,
+      "max": 24000.0
+    },
+    "bot-search-tps": {
+      "name": "Bot Search TPS",
+      "description": "Physics steps per second the pathfinder runs at and tags its output with (240 / 360 / 480 / 1000 / 2400 / 6000).",
+      "type": "float",
+      "default": 240.0,
+      "min": 60.0,
+      "max": 24000.0
+    },
+    "tps-bypass-override": {
+      "name": "Built-In TPS Bypass Override",
+      "description": "Replay at the bot search TPS using FWA's own step accumulation instead of snapping to 240 Hz.",
+      "type": "bool",
+      "default": false
+    },
+    "replay-match-bot-tps": {
+      "name": "Replay Mode: Match Bot Search TPS",
+      "description": "On = replay at macro/search TPS (TPS bypass). Off = quantize the macro to stock 240 Hz for compatibility testing.",
+      "type": "bool",
+      "default": true
+    },
+    "bot-press-cost": {
+      "name": "Pathfinder Press Cost",
+      "description": "Per-toggle score penalty (world units). 0 = pure progress scoring. Automatically scaled by searchTps/240.",
+      "type": "float",
+      "default": 0.0,
+      "min": 0.0,
+      "max": 10.0
+    },
+    "bot-min-hold-ms": {
+      "name": "Pathfinder Min Hold (ms)",
+      "description": "Minimum real-time hold for a press or release. Prevents single-step flutter at high search TPS.",
+      "type": "float",
+      "default": 4.0,
+      "min": 0.0,
+      "max": 100.0
+    },
+    "tps-max-steps-per-frame": {
+      "name": "TPS Bypass Max Steps/Frame",
+      "description": "Cap on physics steps per rendered frame when the TPS bypass override is active (keeps the UI responsive).",
+      "type": "int",
+      "default": 64,
+      "min": 1,
+      "max": 1024
+    }
+  }
+}

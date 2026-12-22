@@ -1,0 +1,65 @@
+name: build
+
+# Produces the real, loadable Windows .geode, plus a fast Linux job that
+# type-checks the mod against the genuine Geode API.
+#
+# A .geode is a zip containing the mod DLL, and that DLL has to target the MSVC
+# ABI because GD's C++ symbols are MSVC-mangled. That can be done natively here
+# (windows-latest) or by cross-compiling with clang on Linux - the local
+# `geode build` path uses the cross-compiler; this workflow uses the native
+# runner because it is faster and matches what most contributors run.
+# See BUILD_REPORT.md, "Building the .geode".
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # Fast, cheap guard: every mod TU must type-check against Geode 5.11.2 /
+  # GD 2.2081 headers. Catches API drift without waiting for a Windows runner.
+  typecheck:
+    name: API type-check (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build simulation core and run self-test
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-Werror"
+          cmake --build build -j"$(nproc)"
+          ./build/fwacli --self-test
+
+      - name: Fetch Geode headers + generate GD bindings
+        run: tools/fetch_geode_headers.sh "$HOME/sdk"
+
+      - name: Type-check mod against the real SDK
+        run: tools/geode_typecheck.sh "$HOME/sdk"
+
+  # The actual artifact.
+  build-windows:
+    name: Windows x64 (.geode)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pins the SDK to mod.json's "geode": "5.11.2" and publishes the
+      # packaged .geode into ${{ steps.build.outputs.output }}.
+      - name: Build mod
+        id: build
+        uses: geode-sdk/build-geode-mod@main
+        with:
+          sdk: given
+          cli: latest
+          target: Win64
+          build-config: Release
+          path: ./
+
+      - name: Upload .geode
+        uses: actions/upload-artifact@v4
+        with:
+          name: frame-window-analyzer-geode
+          path: ${{ steps.build.outputs.output }}
+          if-no-files-found: error
