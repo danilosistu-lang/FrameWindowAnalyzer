@@ -140,8 +140,16 @@ bool decodeLevelString(const std::string& encoded, std::string& outHeader, std::
     const size_t sep = decoded.find(';');
     if (sep == std::string::npos) return false;
 
-    outObjects = decoded.substr(0, sep);
-    outHeader = decoded.substr(sep + 1);
+    // Decrypted k4 layout is `header;object;object;...;` -- the FIRST
+    // semicolon separates the level header (kS38 colours, kA* settings, ...)
+    // from the first object, it does NOT separate objects from header.
+    // Assigning the halves the other way round fed the header to the object
+    // parser: one bogus id=0 object at (15,15), levelLength = 15+300, so the
+    // search "completed" in ~12 ticks with action 0 and emitted a 0-event
+    // macro (0 inputs, 0.000 s). Objects come from everything after the
+    // first ';'.
+    outHeader = decoded.substr(0, sep);
+    outObjects = decoded.substr(sep + 1);
     return true;
 }
 
@@ -149,8 +157,10 @@ sim::World exportWorldFromLevelString(const std::string& levelData, const std::s
     sim::World world;
     (void)headerData;
 
-    // Level header: k2 = length, k19 = dual start.
-    // (Parsed by PlayLayer already; length falls back to the last object.)
+    // The header half (colours / settings) is not parsed here: the start
+    // pose stays at the sim defaults and the level length is derived from
+    // the farthest object below, so an empty/garbled objects half must not
+    // turn into a 300-unit "level" (see the guard on levelLength).
 
     double maxX = 0.0;
     size_t lineStart = 0;
@@ -230,7 +240,12 @@ sim::World exportWorldFromLevelString(const std::string& levelData, const std::s
         world.objects.push_back(std::move(obj));
     }
 
-    world.header.levelLength = maxX + 300.0;
+    // Only derive the length from parsed objects. With none, keep the
+    // World default (10000) instead of maxX(0)+300 = 300, which made
+    // stepTick() complete the level on the first tick.
+    if (!world.objects.empty()) {
+        world.header.levelLength = maxX + 300.0;
+    }
     world.header.objectCount = world.objects.size();
     world.header.triggerCount = world.triggers.size();
 
@@ -249,7 +264,10 @@ sim::World exportWorldFromPlayLayer(PlayLayer* layer) {
     if (!levelString.empty()) {
         std::string header, objects;
         if (decodeLevelString(levelString, header, objects)) {
-            return exportWorldFromLevelString(objects, header);
+            sim::World world = exportWorldFromLevelString(objects, header);
+            if (!world.objects.empty()) return world;
+            // Decoded objects half was empty/garbled: fall through to the
+            // live object batch instead of searching a phantom level.
         }
     }
 

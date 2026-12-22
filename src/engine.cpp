@@ -198,16 +198,36 @@ void Engine::setSafeModeOverride(bool on) {
 
 void Engine::startLivePathfinder() {
     if (copilot_.exchange(true)) return;
+
+    // A finished run clears copilot_ but leaves worker_ joinable;
+    // assigning a new std::thread to a joinable one calls terminate().
+    if (worker_.joinable()) worker_.join();
     stopWorker_ = false;
 
-    worker_ = std::thread([this]() {
+    // Snapshot the world by value under the mutex. The worker must never
+    // read world_ directly: attach()/onLevelReset() rebuild it on the main
+    // thread while a search is running. F2 before a PlayLayer exists (or
+    // after quitting) has no world to search at all.
+    sim::World world;
+    {
+        std::lock_guard lock(mutex_);
+        if (!layer_) { copilot_ = false; return; }
+        world = world_;
+    }
+    bool hasGameplayObject = false;
+    for (const sim::ObjectDef& o : world.objects) {
+        if (o.kind != sim::ObjectKind::Decoration) { hasGameplayObject = true; break; }
+    }
+    if (!hasGameplayObject) { copilot_ = false; return; }
+
+    worker_ = std::thread([this, world = std::move(world)]() mutable {
         sim::SearchOptions opts;
         opts.beamWidth = static_cast<uint32_t>(Settings::get().beamWidth());
         opts.maxTicks = 240u * 60u * 5u;
         opts.threads = static_cast<uint32_t>(Settings::get().threadCount());
 
         while (!stopWorker_.load() && copilot_.load()) {
-            sim::SearchResult res = sim::searchPath(world_, opts);
+            sim::SearchResult res = sim::searchPath(world, opts);
             if (!res.ok) break;
             loadMacro(std::move(res.macro));
             playMacro();

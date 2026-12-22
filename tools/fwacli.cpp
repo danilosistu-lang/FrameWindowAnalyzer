@@ -711,6 +711,31 @@ int cmdSelfTest() {
             sim::ReplayResult rr = sim::replayMacro(w, res.macro, ro);
             check(rr.completed, "pathfinder solution replays to completion");
         }
+
+        // Regression: the swapped k4 halves in decodeLevelString() once
+        // produced exactly this world -- one decoration parsed from the
+        // header at (15,15) with levelLength 315 -- and searchPath()
+        // reported ok with 0 events in ~0 ms. Degenerate worlds must
+        // fail fast, never report a fake instant solution.
+        {
+            sim::World bogus; // defaults: start (0,0), cube, normal speed
+            sim::ObjectDef deco;
+            deco.id = 0; deco.kind = sim::ObjectKind::Decoration;
+            deco.x = 15.f; deco.y = 15.f; deco.w = 30.f; deco.h = 30.f;
+            bogus.objects.push_back(deco);
+            bogus.header.levelLength = 315.0;
+            sim::SearchResult bad = sim::searchPath(bogus, opts);
+            check(!bad.ok, "search rejects decoration-only world (was: 0 inputs in 0s)");
+            check(bad.macro.events.empty(), "rejected degenerate world emits no macro");
+
+            sim::SearchResult empty = sim::searchPath(sim::World{}, opts);
+            check(!empty.ok, "search rejects an empty world");
+
+            sim::World behind = sim::makeFlatTestWorld(4000.0, false);
+            behind.header.startX = 10000.0; // end line at/behind the start
+            sim::SearchResult be = sim::searchPath(behind, opts);
+            check(!be.ok, "search rejects a world whose end is behind the start");
+        }
     }
 
     // -----------------------------------------------------------------

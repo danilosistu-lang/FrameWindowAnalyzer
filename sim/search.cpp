@@ -29,6 +29,28 @@ SearchResult runSearch(const World& world, const MacroSequence* prefix,
 
     SearchResult res;
 
+    // Reject degenerate worlds up front. A world with no gameplay objects,
+    // or whose end line (levelLength - 300, cameraZoom starts at 1.0 --
+    // see step.cpp) is at/behind the start, is "completed" by the very
+    // first stepTick() with action 0. planToMacro() then emits a macro with
+    // 0 events and durationSeconds() == 0, so the caller reports a
+    // "solution with 0 inputs in 0 seconds" that never searched anything.
+    // That was the F2 symptom: the level-string halves were swapped, the
+    // header was parsed as a single decoration at (15,15), and
+    // levelLength became 315. Fail fast instead of faking a solve.
+    bool hasGameplayObject = false;
+    for (const sim::ObjectDef& o : world.objects) {
+        if (o.kind != sim::ObjectKind::Decoration) { hasGameplayObject = true; break; }
+    }
+    if (!hasGameplayObject) {
+        res.message = "world has no gameplay objects";
+        return res;
+    }
+    if (world.header.levelLength - 300.0 <= world.header.startX) {
+        res.message = "level end is at or behind the start position";
+        return res;
+    }
+
     Context ctx;
     ctx.world = &world;
     ctx.opts = &opts;
