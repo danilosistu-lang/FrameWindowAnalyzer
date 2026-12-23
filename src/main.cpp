@@ -22,8 +22,10 @@
 #include "sim/tps.hpp"
 #include "sim/macro_parsers.hpp"
 #include <cmath>
+#include <string_view>
 #include "settings.hpp"
 #include "ui/menu.hpp"
+#include "ui/tps_page.hpp"
 #include "hitborder_view.hpp"
 #include "fwa/version.hpp"
 
@@ -238,23 +240,25 @@ $on_mod(Loaded) {
     // because mod IDs vary between authors; a false positive only shows a
     // note, so this is deliberately permissive.
     {
-        auto lower = [](std::string s) {
+        auto lower = [](std::string_view sv) {
+            std::string s(sv);
             std::transform(s.begin(), s.end(), s.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
             return s;
         };
-        for (auto& mod : geode::Loader::get()->getInstalledMods()) {
+        const std::string selfId = lower(Mod::get()->getID());
+        for (Mod* mod : geode::Loader::get()->getAllMods()) {
             if (!mod) continue;
             const std::string id = lower(mod->getID());
             const std::string name = lower(mod->getName());
-            if (id != lower(Mod::get()->getID()) &&
+            if (id != selfId &&
                 (id.find("bypass") != std::string::npos ||
                  id.find("cbf") != std::string::npos ||
                  name.find("bypass") != std::string::npos ||
                  name.find("cbf") != std::string::npos ||
                  name.find("click between frames") != std::string::npos)) {
                 fwa::foreignBypassDetected = true;
-                log::info("foreign TPS bypass / CBF mod detected: {}", mod->getID());
+                log::info("foreign TPS bypass / CBF mod detected: {}", std::string(mod->getID()));
                 break;
             }
         }

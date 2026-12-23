@@ -107,11 +107,11 @@ void SimPlanner::startCount(const sim::World& world, sim::MacroSequence macro,
         opts.useVulkan = useVulkan && s.vulkanTurbo();
         opts.quantizeTo240 = quantizeTo240;
         if (opts.useVulkan) {
-            opts.gpuSweep = [this](const std::vector<sim::GameSnapshot>& snaps,
-                                  const std::vector<uint8_t>&,
-                                  const std::vector<sim::GpuWindowCandidate>& cands,
-                                  std::vector<sim::GpuWindowResult>& out,
-                                  std::string& deviceName) {
+            opts.gpuSweep = [this, &world](const std::vector<sim::GameSnapshot>& snaps,
+                                          const std::vector<uint8_t>&,
+                                          const std::vector<sim::GpuWindowCandidate>& cands,
+                                          std::vector<sim::GpuWindowResult>& out,
+                                          std::string& deviceName) {
                 return gpuService_.sweep(world, snaps, cands, out, deviceName);
             };
         }
@@ -214,11 +214,11 @@ void SimPlanner::startSolve(const sim::World& world, double searchTps) {
         sim::WindowCountOptions wopts;
         s.applyTo(wopts);
         if (wopts.useVulkan) {
-            wopts.gpuSweep = [this](const std::vector<sim::GameSnapshot>& snaps,
-                                    const std::vector<uint8_t>&,
-                                    const std::vector<sim::GpuWindowCandidate>& cands,
-                                    std::vector<sim::GpuWindowResult>& out,
-                                    std::string& deviceName) {
+            wopts.gpuSweep = [this, &world](const std::vector<sim::GameSnapshot>& snaps,
+                                            const std::vector<uint8_t>&,
+                                            const std::vector<sim::GpuWindowCandidate>& cands,
+                                            std::vector<sim::GpuWindowResult>& out,
+                                            std::string& deviceName) {
                 return gpuService_.sweep(world, snaps, cands, out, deviceName);
             };
         }

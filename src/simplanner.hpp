@@ -87,8 +87,16 @@ public:
 
     void setOnPathfindedPromoted(std::function<void(const sim::MacroSequence&)> cb);
 
-    // Completion callback invoked on the main thread via geode::queueInMainThread.
-    void setOnFinished(std::function<void()> cb);
+    // Completion callbacks invoked on the main thread via
+    // geode::queueInMainThread. Multiple subscribers are supported (the
+    // overlay and the menu both refresh on finish); remove a subscription
+    // when its owner dies so the callback never fires on a dangling `this`.
+    struct OnFinishedSubscription {
+        std::function<void()> cb;
+    };
+    using OnFinishedHandle = std::shared_ptr<OnFinishedSubscription>;
+    OnFinishedHandle addOnFinished(std::function<void()> cb);
+    void removeOnFinished(OnFinishedHandle handle);
 
 private:
     SimPlanner() = default;

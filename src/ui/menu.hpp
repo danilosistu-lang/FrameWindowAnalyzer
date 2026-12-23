@@ -14,6 +14,7 @@ class MainMenu : public geode::Popup {
 public:
     static MainMenu* create();
     bool init();   // Geode 5.x: Popup has init(), not setup()
+    ~MainMenu() override;
 
     void setMacroPath(const std::string& path);
     void onCount(bool withPairs);
