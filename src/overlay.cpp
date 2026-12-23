@@ -1,6 +1,7 @@
 #include "overlay.hpp"
 #include "settings.hpp"
 #include "simplanner.hpp"
+#include "sim/gdmath.hpp"
 
 #include <cmath>
 #include <cstdio>
@@ -58,14 +59,30 @@ void Overlay::detachFromLayer() {
 }
 
 void Overlay::setReport(const sim::WindowCountReport* report) {
-    report_ = report;
+    if (!report) {
+        report_ = nullptr;
+        pairCursor_ = 0;
+        rebuildWorldSpace();
+        rebuildHud();
+        return;
+    }
+    // Copy: the caller's report lives in SimPlanner's unique_ptr and is
+    // freed on the next publish.
+    ownedReport_.push_back(*report);
+    report_ = &ownedReport_.back();
     pairCursor_ = 0;
     rebuildWorldSpace();
     rebuildHud();
 }
 
 void Overlay::setNanPrecision(const sim::NanPrecisionResult* result) {
-    nan_ = result;
+    if (!result) {
+        nan_ = nullptr;
+        rebuildHud();
+        return;
+    }
+    ownedNan_.push_back(*result);
+    nan_ = &ownedNan_.back();
     rebuildHud();
 }
 
@@ -124,7 +141,10 @@ void Overlay::rebuildWorldSpace() {
     // Window brackets + CBF inner bars at each click.
     if (showBrackets_) {
         for (const auto& in : report_->inputs) {
-            const float tickLen = 5.193f; // units per tick at 1x
+            // Units travelled per stock tick at 1x speed (Player::speedUnitsPerTick).
+            const float tickLen = static_cast<float>(
+                sim::kSpeedNormal * sim::kBaseSpeedMult *
+                (sim::kPhysicsStepDt / sim::kTimeWarpDefault));
             const float x0 = in.playerX + static_cast<float>(in.earliestValidStep - static_cast<int64_t>(in.nominalStep)) * tickLen;
             const float x1 = in.playerX + static_cast<float>(in.latestValidStep - static_cast<int64_t>(in.nominalStep)) * tickLen;
             const ccColor4F c = colorForDifficulty(in.difficulty);
@@ -310,9 +330,7 @@ void Overlay::update(float dt) {
     // Pull the newest report from the planner when counting finishes.
     if (!report_) {
         if (const sim::WindowCountReport* r = SimPlanner::get().lastReport()) {
-            report_ = r;
-            rebuildWorldSpace();
-            rebuildHud();
+            setReport(r);
         }
     }
 

@@ -100,7 +100,6 @@ void applyTriggerProps(sim::TriggerDef& t, const std::vector<std::string>& kv) {
         else if (k == "28") t.touchTriggered = toInt(v) != 0;
         else if (k == "51") t.targetGroup = toInt(v);
         else if (k == "71") t.centerGroup = toInt(v);
-        else if (k == "10" && t.id == sim::ids::kTrigAlpha) t.alpha = toDouble(v, 1.0);
         else if (k == "23") t.duration = toDouble(v);
         else if (k == "8") t.moveX = toDouble(v);
         else if (k == "9") t.moveY = toDouble(v);
@@ -120,7 +119,6 @@ void applyTriggerProps(sim::TriggerDef& t, const std::vector<std::string>& kv) {
         else if (k == "123") t.maxSpeed = toDouble(v);
         else if (k == "393") t.followDelay = toDouble(v);
         else if (k == "394") t.activateGroup = toInt(v) != 0;
-        else if (k == "51" && t.id == sim::ids::kTrigCount) t.targetGroup = toInt(v);
         else if (k == "479") t.spawnDelay = toDouble(v);
         else if (k == "460") t.easing = toInt(v);
         else if (k == "461") t.timeWarp = toDouble(v, 1.0);
@@ -155,12 +153,37 @@ bool decodeLevelString(const std::string& encoded, std::string& outHeader, std::
 
 sim::World exportWorldFromLevelString(const std::string& levelData, const std::string& headerData) {
     sim::World world;
-    (void)headerData;
 
-    // The header half (colours / settings) is not parsed here: the start
-    // pose stays at the sim defaults and the level length is derived from
-    // the farthest object below, so an empty/garbled objects half must not
-    // turn into a 300-unit "level" (see the guard on levelLength).
+    // The level-start half is a flat `k,v,k,v,...` sequence (gd.docs
+    // inner-level-string table): kA2 = start gamemode, kA3 = mini,
+    // kA4 = speed, kA8 = dual, kA11 = flipped gravity, kA13 = song
+    // offset. Colours (kS38) and textures are not simulated. The level
+    // length is derived from the farthest object below, so an empty or
+    // garbled objects half must not turn into a 300-unit "level" (see the
+    // guard on levelLength).
+    if (!headerData.empty()) {
+        const std::vector<std::string> kv = splitKeyValues(headerData);
+        for (size_t i = 0; i + 1 < kv.size(); i += 2) {
+            const std::string& k = kv[i];
+            const std::string& v = kv[i + 1];
+            if (k == "kA2") {
+                const int mode = toInt(v, -1);
+                if (mode >= 0 && mode <= 7) world.header.startMode = static_cast<uint8_t>(mode);
+            } else if (k == "kA3") {
+                world.header.startMini = toInt(v) != 0;
+            } else if (k == "kA4") {
+                const int speed = toInt(v, -1);
+                if (speed >= 0 && speed <= 4) world.header.startSpeed = static_cast<uint8_t>(speed);
+            } else if (k == "kA8") {
+                world.header.dualStart = toInt(v) != 0;
+            } else if (k == "kA11") {
+                world.header.startGravity = toInt(v) != 0;
+            } else if (k == "kA13") {
+                const double off = toDouble(v, 0.0);
+                if (std::isfinite(off)) world.header.songOffset = off;
+            }
+        }
+    }
 
     double maxX = 0.0;
     size_t lineStart = 0;

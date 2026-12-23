@@ -126,21 +126,29 @@ class $modify(FWAKeyboard, CCKeyboardDispatcher) {
                     return true;
                 }
                 case KEY_F2:
-                    Engine::get().startLivePathfinder();
-                    Notification::create("FWA: live pathfinder started", NotificationIcon::Info)->show();
+                    if (Engine::get().startLivePathfinder()) {
+                        Notification::create("FWA: live pathfinder started", NotificationIcon::Info)->show();
+                    } else {
+                        Notification::create("FWA: no level loaded to search", NotificationIcon::Error)->show();
+                    }
                     return true;
                 case KEY_F3: {
-                    auto* editor = TickEditor::create();
-                    if (editor) {
-                        const auto* rep = SimPlanner::get().lastReport();
-                        if (rep) {
-                            editor->setContext(sim::MacroSequence{}, *rep);
-                            editor->show();
-                        }
+                    const auto* rep = SimPlanner::get().lastReport();
+                    if (!rep) {
+                        Notification::create("FWA: no count report yet", NotificationIcon::Error)->show();
+                        return true;
+                    }
+                    if (auto* editor = TickEditor::create()) {
+                        editor->setContext(sim::MacroSequence{}, *rep);
+                        editor->show();
                     }
                     return true;
                 }
                 case KEY_F4:
+                    if (!Engine::get().attached()) {
+                        Notification::create("FWA: no level loaded to solve", NotificationIcon::Error)->show();
+                        return true;
+                    }
                     SimPlanner::get().startSolve(Engine::get().world(),
                                                  Settings::get().searchTps());
                     Notification::create("FWA: solving level at " +
@@ -225,13 +233,40 @@ class $modify(FWAKeyboard, CCKeyboardDispatcher) {
 $on_mod(Loaded) {
     log::info("FrameWindowAnalyzer v{} loaded", FWA_VERSION_STRING);
 
+    // Flag a foreign TPS bypass / CBF mod so the TPS page can warn about
+    // conflicting physics-rate changes. Matched by name (case-insensitive)
+    // because mod IDs vary between authors; a false positive only shows a
+    // note, so this is deliberately permissive.
+    {
+        auto lower = [](std::string s) {
+            std::transform(s.begin(), s.end(), s.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            return s;
+        };
+        for (auto& mod : geode::Loader::get()->getInstalledMods()) {
+            if (!mod) continue;
+            const std::string id = lower(mod->getID());
+            const std::string name = lower(mod->getName());
+            if (id != lower(Mod::get()->getID()) &&
+                (id.find("bypass") != std::string::npos ||
+                 id.find("cbf") != std::string::npos ||
+                 name.find("bypass") != std::string::npos ||
+                 name.find("cbf") != std::string::npos ||
+                 name.find("click between frames") != std::string::npos)) {
+                fwa::foreignBypassDetected = true;
+                log::info("foreign TPS bypass / CBF mod detected: {}", mod->getID());
+                break;
+            }
+        }
+    }
+
     // Restore the persisted TPS bypass state so a saved 6000 TPS setup keeps
     // its replay rate across launches.
     Engine::get().setTpsOverride(Settings::get().tpsBypassEnabled(),
                                  Settings::get().searchTps());
 
     // Publish the newest count report to the overlay automatically.
-    SimPlanner::get().setOnFinished([]() {
+    SimPlanner::get().addOnFinished([]() {
         if (g_overlay) {
             g_overlay->setReport(SimPlanner::get().lastReport());
             g_overlay->setNanPrecision(SimPlanner::get().lastNanPrecision());

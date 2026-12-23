@@ -161,6 +161,27 @@ bool classifyStrictDependence(DependentPairResult& r) {
 // ===========================================================================
 namespace {
 
+// Same shift composition as window_counter::applyShiftedEdge: the held
+// state differs from nominal over the whole interval between origStep and
+// shiftedStep, not just at the two edge ticks. Undoing only the single
+// nominal tick would re-press on the next tick and positive shifts would
+// replay the nominal timing.
+uint8_t applyShiftedEdge(uint8_t base, uint64_t t, int64_t origStep,
+                         int64_t shiftedStep, bool down, bool player2) {
+    const uint8_t mask = player2 ? 2u : 1u;
+    const int64_t tt = static_cast<int64_t>(t);
+    auto setBit = [&](uint8_t v, bool val) -> uint8_t {
+        return val ? static_cast<uint8_t>(v | mask)
+                   : static_cast<uint8_t>(v & ~mask);
+    };
+    if (shiftedStep < origStep && tt >= shiftedStep && tt < origStep) {
+        base = setBit(base, down);
+    } else if (shiftedStep > origStep && tt >= origStep && tt < shiftedStep) {
+        base = setBit(base, !down);
+    }
+    return base;
+}
+
 struct SweepContext {
     const World* world = nullptr;
     const MacroSequence* macro = nullptr;
@@ -215,16 +236,21 @@ DependentPairResult analyzePair(const World& world, const MacroSequence& macro,
     for (const MacroEvent& e : macro.events) maxStep = std::max(maxStep, e.step);
     ctx.buttons = macro.toTickButtons(maxStep + 2);
 
-    const GameSnapshot* snapPtr = findSnapshot(ctx.base.snapshots, ea.step);
-    GameSnapshot snap;
-    if (snapPtr) snap = *snapPtr;
-    else if (!ctx.base.snapshots.empty()) snap = ctx.base.snapshots.front();
-
     // Row-prefix cached sweep: for each deltaA simulate up to stepB+minDeltaB-1,
     // then clone the intermediate state across every deltaB.
     for (int32_t dA = r.minDeltaA; dA <= r.maxDeltaA; ++dA) {
         const int64_t shiftedA = static_cast<int64_t>(ea.step) + dA;
         if (shiftedA < 0) continue;
+
+        // Snapshot at or before min(nominal, shifted) A tick (see
+        // window_counter): a snapshot past the nominal A edge already
+        // contains that edge.
+        const GameSnapshot* snapPtr = findSnapshot(
+            ctx.base.snapshots,
+            static_cast<uint64_t>(std::min<int64_t>(static_cast<int64_t>(ea.step), shiftedA)));
+        GameSnapshot snap;
+        if (snapPtr) snap = *snapPtr;
+        else if (!ctx.base.snapshots.empty()) snap = ctx.base.snapshots.front();
 
         // Prefix simulation from the snapshot to just before the B sweep.
         Game prefix = snap.game;
@@ -234,12 +260,8 @@ DependentPairResult analyzePair(const World& world, const MacroSequence& macro,
             for (uint64_t t = snap.tick; t < static_cast<uint64_t>(std::max<int64_t>(prefixEnd, 0)); ++t) {
                 uint8_t base = t < ctx.buttons.size() ? ctx.buttons[t]
                                                      : (ctx.buttons.empty() ? 0u : ctx.buttons.back());
-                if (static_cast<int64_t>(t) == shiftedA) {
-                    if (ea.player2) base = ea.down ? static_cast<uint8_t>(base | 2u)
-                                                   : static_cast<uint8_t>(base & ~2u);
-                    else            base = ea.down ? static_cast<uint8_t>(base | 1u)
-                                                   : static_cast<uint8_t>(base & ~1u);
-                }
+                base = applyShiftedEdge(base, t, static_cast<int64_t>(ea.step),
+                                        shiftedA, ea.down, ea.player2);
                 if (!stepTick(prefix, base)) { alivePrefix = false; break; }
                 if (prefix.completed) break;
             }
@@ -249,7 +271,8 @@ DependentPairResult analyzePair(const World& world, const MacroSequence& macro,
             }
         }
 
-        // Clone the prefix state across deltaB.
+        // Clone the prefix state across deltaB. A may not have been applied
+        // yet if shiftedA >= prefixEnd, so apply both shifts here.
         for (int32_t dB = r.minDeltaB; dB <= r.maxDeltaB; ++dB) {
             const int64_t shiftedB = static_cast<int64_t>(eb.step) + dB;
             if (shiftedB < 0) continue;
@@ -262,12 +285,10 @@ DependentPairResult analyzePair(const World& world, const MacroSequence& macro,
             for (uint64_t t = g.tick; t < static_cast<uint64_t>(end); ++t) {
                 uint8_t base = t < ctx.buttons.size() ? ctx.buttons[t]
                                                       : (ctx.buttons.empty() ? 0u : ctx.buttons.back());
-                if (static_cast<int64_t>(t) == shiftedB) {
-                    if (eb.player2) base = eb.down ? static_cast<uint8_t>(base | 2u)
-                                                   : static_cast<uint8_t>(base & ~2u);
-                    else            base = eb.down ? static_cast<uint8_t>(base | 1u)
-                                                   : static_cast<uint8_t>(base & ~1u);
-                }
+                base = applyShiftedEdge(base, t, static_cast<int64_t>(ea.step),
+                                        shiftedA, ea.down, ea.player2);
+                base = applyShiftedEdge(base, t, static_cast<int64_t>(eb.step),
+                                        shiftedB, eb.down, eb.player2);
                 if (!stepTick(g, base)) { alive = false; break; }
                 if (g.completed) break;
             }

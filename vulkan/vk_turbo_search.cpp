@@ -516,7 +516,12 @@ bool TurboSearch::cpuVerifyWindow(const sim::World& world,
                                   const std::vector<sim::GameSnapshot>& snapshots,
                                   const std::vector<uint8_t>& tickButtons,
                                   const WindowCandidate& cand) {
-    const sim::GameSnapshot* snap = sim::findSnapshot(snapshots, cand.stepA);
+    const int64_t edgeTick = cand.stepA + cand.deltaA;
+    // Snapshot at or before min(nominal, shifted) edge: a snapshot past
+    // the nominal step already contains the nominal edge.
+    const sim::GameSnapshot* snap = sim::findSnapshot(
+        snapshots, static_cast<uint64_t>(
+                       std::max<int64_t>(std::min<int64_t>(cand.stepA, edgeTick), 0)));
     sim::Game g;
     if (snap) {
         g = snap->game;
@@ -525,29 +530,40 @@ bool TurboSearch::cpuVerifyWindow(const sim::World& world,
     }
 
     const uint64_t startTick = snap ? snap->tick : 0;
-    const int64_t edgeTick = cand.stepA + cand.deltaA;
     const uint64_t end = static_cast<uint64_t>(
         std::max<int64_t>(static_cast<int64_t>(startTick), edgeTick + cand.horizonTicks));
 
-    for (uint64_t t = startTick; t < end; ++t) {
+    const uint8_t mask = cand.player2 ? 2u : 1u;
+    auto setBit = [&](uint8_t v, bool val) -> uint8_t {
+        return val ? static_cast<uint8_t>(v | mask)
+                   : static_cast<uint8_t>(v & ~mask);
+    };
+    // Held state relative to the candidate edge: it differs from nominal
+    // over the whole interval between cand.stepA and edgeTick, not just
+    // at the two edge ticks (undoing only the nominal tick would re-press
+    // on the next tick).
+    auto heldAt = [&](uint64_t t) -> uint8_t {
         uint8_t base = t < tickButtons.size() ? tickButtons[t]
                                              : (tickButtons.empty() ? 0u : tickButtons.back());
+        const int64_t tt = static_cast<int64_t>(t);
+        if (edgeTick < cand.stepA && tt >= edgeTick && tt < cand.stepA) {
+            base = setBit(base, cand.down);
+        } else if (edgeTick > cand.stepA && tt >= cand.stepA && tt < edgeTick) {
+            base = setBit(base, !cand.down);
+        }
+        return base;
+    };
 
-        if (cand.subAlphaA > 0.0 && cand.subAlphaA < 1.0 &&
-            static_cast<int64_t>(t) == edgeTick) {
-            uint8_t next = base;
-            if (cand.player2) next = cand.down ? static_cast<uint8_t>(next | 2u)
-                                               : static_cast<uint8_t>(next & ~2u);
-            else              next = cand.down ? static_cast<uint8_t>(next | 1u)
-                                               : static_cast<uint8_t>(next & ~1u);
-            sim::stepTickSubstep(g, base, next, cand.subAlphaA);
+    for (uint64_t t = startTick; t < end; ++t) {
+        if (static_cast<int64_t>(t) == edgeTick &&
+            cand.subAlphaA > 0.0 && cand.subAlphaA < 1.0) {
+            // Pre-edge held state -> post-edge state.
+            const uint8_t prev = setBit(heldAt(t), !cand.down);
+            const uint8_t next = setBit(heldAt(t), cand.down);
+            sim::stepTickSubstep(g, prev, next, cand.subAlphaA);
         } else {
-            if (static_cast<int64_t>(t) == edgeTick) {
-                if (cand.player2) base = cand.down ? static_cast<uint8_t>(base | 2u)
-                                                   : static_cast<uint8_t>(base & ~2u);
-                else              base = cand.down ? static_cast<uint8_t>(base | 1u)
-                                                   : static_cast<uint8_t>(base & ~1u);
-            }
+            uint8_t base = heldAt(t);
+            if (static_cast<int64_t>(t) == edgeTick) base = setBit(base, cand.down);
             sim::stepTick(g, base);
         }
 
@@ -596,6 +612,81 @@ void cpuWindowSweep(const sim::World& world,
         });
     }
     for (auto& th : pool) th.join();
+}
+
+bool TurboSweepService::sweep(const sim::World& world,
+                              const std::vector<sim::GameSnapshot>& snapshots,
+                              const std::vector<sim::GpuWindowCandidate>& candidates,
+                              std::vector<sim::GpuWindowResult>& out,
+                              std::string& deviceName) {
+    out.clear();
+    if (candidates.empty() || snapshots.empty()) return false;
+    if (!turbo_.initialize()) {
+        lastError_ = turbo_.lastError();
+        return false;
+    }
+    if (!turbo_.uploadWorld(world)) {
+        lastError_ = turbo_.lastError();
+        return false;
+    }
+
+    std::vector<SnapshotGPU> snaps;
+    snaps.reserve(snapshots.size());
+    for (const sim::GameSnapshot& s : snapshots) {
+        SnapshotGPU g{};
+        g.pos[0] = static_cast<float>(s.game.p1.s.x);
+        g.pos[1] = static_cast<float>(s.game.p1.s.y);
+        g.pos[2] = static_cast<float>(s.game.p1.s.vx);
+        g.pos[3] = static_cast<float>(s.game.p1.s.vy);
+        g.state[0] = static_cast<float>(s.game.p1.s.mode);
+        g.state[1] = static_cast<float>(s.game.p1.s.speed);
+        g.state[2] = (s.game.p1.s.gravity ? 1.0f : 0.0f) +
+                      (s.game.p1.s.mini ? 2.0f : 0.0f);
+        g.meta[0] = static_cast<float>(s.tick);
+        g.meta[1] = static_cast<float>(s.game.effects.timeWarp);
+        g.meta[2] = s.game.p1.s.onGround ? 1.0f : 0.0f;
+        snaps.push_back(g);
+    }
+
+    std::vector<WindowCandidate> cands;
+    cands.reserve(candidates.size());
+    for (const sim::GpuWindowCandidate& c : candidates) {
+        const int64_t edgeTick = c.stepA + c.deltaA;
+        const int64_t startStep = std::min<int64_t>(c.stepA, edgeTick);
+        uint32_t snapIdx = 0;
+        for (size_t i = 0; i < snapshots.size(); ++i) {
+            if (static_cast<int64_t>(snapshots[i].tick) <= startStep) snapIdx = static_cast<uint32_t>(i);
+            else break;
+        }
+        WindowCandidate w;
+        w.snapshotIndex = snapIdx;
+        w.stepA = c.stepA;
+        w.deltaA = c.deltaA;
+        w.subAlphaA = 0.0;  // integer-tick sweep: no sub-step split
+        w.horizonTicks = c.horizonTicks;
+        w.down = c.down;
+        w.player2 = c.player2;
+        w.heldBefore = 0;
+        w.id = c.id;
+        cands.push_back(w);
+    }
+
+    std::vector<WindowCandidateResult> gpuRes;
+    if (!turbo_.dispatchWindowSweep(snaps, cands, gpuRes) ||
+        gpuRes.size() != cands.size()) {
+        lastError_ = turbo_.lastError();
+        return false;
+    }
+
+    out.reserve(gpuRes.size());
+    for (const WindowCandidateResult& r : gpuRes) {
+        sim::GpuWindowResult o;
+        o.id = r.id;
+        o.survived = r.survived;
+        out.push_back(o);
+    }
+    deviceName = turbo_.deviceName();
+    return true;
 }
 
 } // namespace fwa::vk

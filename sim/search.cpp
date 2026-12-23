@@ -156,6 +156,12 @@ SearchResult runSearch(const World& world, const MacroSequence* prefix,
                 if (action != node.action) {
                     child.score -= static_cast<float>(opts.scaledPressCost());
                 }
+                // Dedup before moving: tryInsertSeen inspects the child
+                // state, which a push_back(move) would leave unspecified.
+                if (!tryInsertSeen(ctx, child.game)) {
+                    continue;
+                }
+
                 children.push_back(std::move(child));
 
                 if (children.back().game.completed) {
@@ -175,10 +181,6 @@ SearchResult runSearch(const World& world, const MacroSequence* prefix,
                     res.elapsedMs = std::chrono::duration<double, std::milli>(
                         clock::now() - t0).count();
                     return res;
-                }
-
-                if (!tryInsertSeen(ctx, child.game)) {
-                    continue;
                 }
             }
         }

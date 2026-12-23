@@ -27,10 +27,13 @@ void Engine::attach(PlayLayer* layer) {
 }
 
 void Engine::detach() {
+    // Stop and join the live-pathfinder worker before dropping the layer:
+    // the worker must not outlive the engine's attachment.
+    stopLivePathfinder();
     std::lock_guard lock(mutex_);
     layer_ = nullptr;
     playing_ = false;
-    copilot_ = false;
+    injectedButtons_.store(0);
 }
 
 void Engine::rebuildWorld() {
@@ -90,6 +93,8 @@ uint32_t Engine::stepsForFrame() const {
 }
 
 void Engine::setTpsOverride(bool enabled, double tps) {
+    // Safe mode: never alter the live attempt's physics rate.
+    if (enabled && safeModeActive()) return;
     tpsOverride_.store(enabled);
     tps_.store(sim::tps::clampTps(tps));
     if (enabled) {
@@ -124,19 +129,27 @@ void Engine::onGameTick(uint8_t buttons) {
             advance = playAccumulator_.advance(activeTps(), maxStepsPerFrame_.load());
         }
 
-        const std::vector<uint8_t> ticks = macro_.toTickButtons(0);
         for (uint32_t i = 0; i < advance; ++i) {
             const uint64_t tick = playTick_.load();
-            if (tick >= ticks.size()) { stopMacro(); return; }
-            const uint8_t want = ticks[tick];
+            if (tick >= macroTicks_.size()) { stopMacroLocked(); return; }
+            const uint8_t want = macroTicks_[tick];
 
-            // Feed the live layer the macro's button state (edge detection
-            // happens inside GJBaseGameLayer through the normal pushButton path).
-            if (want & 1u) {
-                layer_->handleButton(true, 1, !(buttons & 1u));
-            }
-            if (want & 2u) {
-                layer_->handleButton(true, 2, !(buttons & 2u));
+            // Safe mode: advance the playback clock and mirror only; do not
+            // inject into the live layer, so the attempt's stats are
+            // untouched. Injection resumes when safe mode is off.
+            if (!safeModeActive()) {
+                // Inject only the edges: diff the macro's held state against
+                // what was last injected, so each press and release reaches
+                // the live layer exactly once. (Re-pressing every tick and
+                // never releasing left the cube permanently held.)
+                const uint8_t injected = injectedButtons_.load();
+                if ((want & 1u) != (injected & 1u)) {
+                    layer_->handleButton((want & 1u) != 0, 1, true);
+                }
+                if ((want & 2u) != (injected & 2u)) {
+                    layer_->handleButton((want & 2u) != 0, 2, false);
+                }
+                injectedButtons_.store(want);
             }
             playTick_.store(tick + 1);
         }
@@ -168,14 +181,19 @@ void Engine::loadMacro(sim::MacroSequence macro) {
     macro_ = std::move(macro);
     playTick_ = 0;
     macroStep_ = 0;
+    injectedButtons_.store(0);
     stepAccumulator_.reset();
     playAccumulator_.reset();
-    // A macro tagged at a non-native rate drives the override automatically so
-    // an in-memory 6000 TPS solution replays at 6000 TPS.
-    if (!sim::tps::isValidTps(macro_.macroTps) ||
-        std::abs(macro_.macroTps - sim::tps::kNativeTps) > 1e-6) {
-        mirror_.stepScale = sim::tps::stepScaleFor(macro_.macroTps);
-    }
+    // Cache the held-state stream once; onGameTick used to rebuild it on
+    // every frame.
+    uint64_t maxStep = 0;
+    for (const sim::MacroEvent& e : macro_.events) maxStep = std::max(maxStep, e.step);
+    macroTicks_ = macro_.toTickButtons(maxStep + 2);
+    // The mirror must track the macro's own rate. Always reset (a native
+    // macro must clear a previous bypass rate, not inherit it).
+    mirror_.stepScale = sim::tps::isValidTps(macro_.macroTps)
+                            ? sim::tps::stepScaleFor(macro_.macroTps)
+                            : 1.0;
 }
 
 void Engine::playMacro() {
@@ -183,9 +201,21 @@ void Engine::playMacro() {
     playing_ = true;
 }
 
-void Engine::stopMacro() {
+void Engine::stopMacroLocked() {
     playing_ = false;
     playAccumulator_.reset();
+    // Release anything still held so the layer is not left pressed.
+    const uint8_t injected = injectedButtons_.load();
+    if (layer_ && injected != 0) {
+        if (injected & 1u) layer_->handleButton(false, 1, true);
+        if (injected & 2u) layer_->handleButton(false, 2, false);
+    }
+    injectedButtons_.store(0);
+}
+
+void Engine::stopMacro() {
+    std::lock_guard lock(mutex_);
+    stopMacroLocked();
 }
 
 bool Engine::safeModeActive() const {
@@ -196,8 +226,8 @@ void Engine::setSafeModeOverride(bool on) {
     safeOverride_.store(on);
 }
 
-void Engine::startLivePathfinder() {
-    if (copilot_.exchange(true)) return;
+bool Engine::startLivePathfinder() {
+    if (copilot_.exchange(true)) return false;
 
     // A finished run clears copilot_ but leaves worker_ joinable;
     // assigning a new std::thread to a joinable one calls terminate().
@@ -211,14 +241,14 @@ void Engine::startLivePathfinder() {
     sim::World world;
     {
         std::lock_guard lock(mutex_);
-        if (!layer_) { copilot_ = false; return; }
+        if (!layer_) { copilot_ = false; return false; }
         world = world_;
     }
     bool hasGameplayObject = false;
     for (const sim::ObjectDef& o : world.objects) {
         if (o.kind != sim::ObjectKind::Decoration) { hasGameplayObject = true; break; }
     }
-    if (!hasGameplayObject) { copilot_ = false; return; }
+    if (!hasGameplayObject) { copilot_ = false; return false; }
 
     worker_ = std::thread([this, world = std::move(world)]() mutable {
         sim::SearchOptions opts;
@@ -235,6 +265,7 @@ void Engine::startLivePathfinder() {
         }
         copilot_ = false;
     });
+    return true;
 }
 
 void Engine::stopLivePathfinder() {

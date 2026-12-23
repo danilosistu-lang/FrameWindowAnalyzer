@@ -29,17 +29,18 @@ void pruneBeam(Context& ctx, std::vector<BeamNode>& candidates, uint32_t beamWid
     usedBuckets.reserve(beamWidth);
 
     // Pass 1: one node per bucket.
-    for (const BeamNode& n : candidates) {
+    std::vector<uint32_t> taken;
+    taken.reserve(beamWidth);
+    for (uint32_t i = 0; i < candidates.size(); ++i) {
         if (pruned.size() >= reserve) break;
-        const int64_t b = bucket(n);
+        const int64_t b = bucket(candidates[i]);
         if (std::find(usedBuckets.begin(), usedBuckets.end(), b) != usedBuckets.end()) continue;
         usedBuckets.push_back(b);
-        pruned.push_back(n);
+        pruned.push_back(candidates[i]);
+        taken.push_back(i);  // Pass 2 must not re-add a Pass-1 pick
     }
 
     // Pass 2: fill with the best remaining nodes.
-    std::vector<uint32_t> taken;
-    taken.reserve(beamWidth);
     for (uint32_t i = 0; i < candidates.size() && pruned.size() < beamWidth; ++i) {
         if (std::find(taken.begin(), taken.end(), i) != taken.end()) continue;
         pruned.push_back(candidates[i]);

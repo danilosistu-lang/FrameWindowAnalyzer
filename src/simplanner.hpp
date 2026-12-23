@@ -16,6 +16,7 @@
 #include "sim/nan_precision.hpp"
 #include "sim/macro_ir.hpp"
 #include "sim/search.hpp"
+#include "vulkan/vk_turbo_search.hpp"
 
 namespace fwa {
 
@@ -100,6 +101,9 @@ private:
                  const std::string& line);
 
     std::thread worker_;
+    // GPU prefilter for counts (counts run on the single worker thread, so
+    // this is never used concurrently).
+    fwa::vk::TurboSweepService gpuService_;
     std::atomic<bool> cancel_{false};
     std::atomic<PlannerStage> stage_{PlannerStage::Idle};
     std::atomic<double> progress_{0.0};
@@ -109,7 +113,7 @@ private:
     std::unique_ptr<sim::WindowCountReport> report_;
     std::unique_ptr<sim::MacroSequence> macro_;
     std::unique_ptr<sim::NanPrecisionResult> nan_;
-    std::function<void()> onFinished_;
+    std::vector<OnFinishedHandle> onFinishedCbs_;
 
     // Pathfinder handoff state (guarded by stateMutex_).
     std::optional<sim::MacroSequence> latestPathfindedMacro_;

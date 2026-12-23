@@ -55,7 +55,10 @@ struct SearchOptions {
     [[nodiscard]] uint32_t commitWindowTicks() const noexcept;
     [[nodiscard]] double scaledPressCost() const noexcept;
     // Convert a native (240 Hz) tick budget into steps at targetTps.
-    [[nodiscard]] uint32_t scaledMaxTicks() const noexcept { return maxTicks; }
+    [[nodiscard]] uint32_t scaledMaxTicks() const noexcept {
+        return static_cast<uint32_t>(std::max(
+            1.0, std::round(static_cast<double>(maxTicks) * tpsScale())));
+    }
 
     // Debug / progress.
     std::function<void(uint32_t layer, size_t beamSize, double progress)> onLayer;

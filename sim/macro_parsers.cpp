@@ -880,6 +880,12 @@ MacroLoadResult loadMacroFromBytes(const uint8_t* data, size_t size,
 
     if (!ok) { res.error = err; return res; }
 
+    // Every parser normalizes event times into 240 Hz tick steps via
+    // addEventFromFrames; make the IR's interpretation rate explicit so a
+    // 6000 FPS source does not imply 6000 TPS steps.
+    res.macro.macroTps = sim::tps::kNativeTps;
+    res.macro.nativeStepMapping = true;
+
     sanitizeMacro(res.macro);
     res.ok = true;
     return res;
@@ -905,6 +911,9 @@ bool saveMacroAsGdr(const MacroSequence& macro, const std::string& path) {
     if (!f) return false;
 
     const double fps = macro.sourceFps > 0.0 ? macro.sourceFps : 240.0;
+    // exactTick() is expressed in macroTps steps, not 240 Hz ticks: convert
+    // by the macro's own rate so a 6000 TPS macro exports at its true times.
+    const double macroTps = sim::tps::clampTps(macro.macroTps);
 
     f << "{\n";
     f << "  \"format\": \"GDR\",\n";
@@ -919,7 +928,7 @@ bool saveMacroAsGdr(const MacroSequence& macro, const std::string& path) {
     for (size_t i = 0; i < macro.events.size(); ++i) {
         const MacroEvent& e = macro.events[i];
         const double exact = e.exactTick();
-        const double frame = exact * (fps / 240.0);
+        const double frame = exact * (fps / macroTps);
         f << "    {\"frame\": " << static_cast<uint64_t>(std::floor(frame))
           << ", \"subframe\": " << (frame - std::floor(frame))
           << ", \"down\": " << (e.down ? "true" : "false")

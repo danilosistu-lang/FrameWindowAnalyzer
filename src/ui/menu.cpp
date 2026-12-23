@@ -19,6 +19,11 @@ namespace fwa {
 
 using namespace geode::prelude;
 
+MainMenu::~MainMenu() {
+    // Never fire the finish callback on a destroyed menu.
+    SimPlanner::get().removeOnFinished(finishedSub_);
+}
+
 MainMenu* MainMenu::create() {
     auto* ret = new MainMenu();
     if (ret && ret->init()) {
@@ -169,7 +174,7 @@ bool MainMenu::init() {
         m_mainLayer->addChild(sourceBadge_, 2);
     }
 
-    SimPlanner::get().setOnFinished([this]() {
+    finishedSub_ = SimPlanner::get().addOnFinished([this]() {
         if (auto* l = m_mainLayer ? m_mainLayer->getChildByID("status-label") : nullptr) {
             if (auto* lbl = typeinfo_cast<CCLabelBMFont*>(l)) {
                 lbl->setString(SimPlanner::get().statusLine().c_str());
