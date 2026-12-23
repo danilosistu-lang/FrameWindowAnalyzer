@@ -111,6 +111,36 @@ void applyCountingPreset(CountingPreset p, WindowCountOptions& opts);
 // Returns the preset whose exact configuration matches `opts`, or Custom.
 [[nodiscard]] CountingPreset detectMatchingPreset(const WindowCountOptions& opts) noexcept;
 
+// One (event, shift) candidate for the GPU prefilter. `id` is unique per
+// sweep and index-parallel to the caller's candidate list.
+struct GpuWindowCandidate {
+    int64_t  stepA = 0;          // nominal tick of the event
+    int32_t  deltaA = 0;         // tick shift under test
+    int64_t  horizonTicks = 60;
+    bool     down = true;
+    bool     player2 = false;
+    uint32_t id = 0;
+};
+
+struct GpuWindowResult {
+    uint32_t id = 0;
+    bool survived = false;
+};
+
+// Dependency-injected GPU prefilter. When set (and `useVulkan` is true), the
+// counter classifies every (event, shift) candidate through the hook instead
+// of simulating it on the CPU. The hook must return exactly one result per
+// candidate, in order, and return true on success; any failure falls back to
+// the plain CPU sweep. GPU survivors (and deaths adjacent to a survivor)
+// are CPU-verified when `cpuBitExactVerify` is set. The hook may set
+// `deviceName` so the report records which backend ran.
+using GpuSweepFn = std::function<bool(
+    const std::vector<GameSnapshot>& snapshots,
+    const std::vector<uint8_t>& buttons,
+    const std::vector<GpuWindowCandidate>& candidates,
+    std::vector<GpuWindowResult>& out,
+    std::string& deviceName)>;
+
 struct WindowCountOptions {
     int32_t  maxWindowSweep = 30;      // +- ticks searched around the nominal
     uint32_t cbfSubdivisions = 64;     // sub-intervals per tick
@@ -121,6 +151,7 @@ struct WindowCountOptions {
     uint32_t maxPairGapTicks = 180;
     uint32_t threadCount = 0;          // 0 = hardware concurrency
     bool     useVulkan = true;
+    GpuSweepFn gpuSweep;               // optional GPU prefilter (see above)
     std::string label;                 // optional report label
 
     // ---- Rate handling ----------------------------------------------

@@ -5,6 +5,7 @@
 
 #include <Geode/Geode.hpp>
 
+#include "simplanner.hpp"
 #include "sim/macro_ir.hpp"
 
 namespace fwa {
@@ -56,6 +57,7 @@ private:
     // Follow-up UI state.
     cocos2d::CCLabelBMFont* presetLabel_ = nullptr;
     cocos2d::CCLabelBMFont* sourceBadge_ = nullptr;
+    SimPlanner::OnFinishedHandle finishedSub_;
 };
 
 } // namespace fwa

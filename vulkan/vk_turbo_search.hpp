@@ -15,6 +15,7 @@
 #include "sim/world.hpp"
 #include "sim/macro_ir.hpp"
 #include "sim/cbf_model.hpp"
+#include "sim/window_counter.hpp"
 #include "vulkan/vk_context.hpp"
 
 namespace fwa::vk {
@@ -159,6 +160,26 @@ private:
     Pipeline pairPipe_;
 
     static constexpr uint64_t kMaxBatch = 65536;
+};
+
+// Adapter from the sim::GpuSweepFn hook (sim/window_counter.hpp) to a
+// TurboSearch instance. Lazily initializes Vulkan and re-uploads the world
+// geometry on every sweep; returns false when the backend is unavailable so
+// the counter falls back to the CPU sweep. Not thread-safe: counts run on a
+// single worker thread at a time.
+class TurboSweepService {
+public:
+    bool sweep(const sim::World& world,
+               const std::vector<sim::GameSnapshot>& snapshots,
+               const std::vector<sim::GpuWindowCandidate>& candidates,
+               std::vector<sim::GpuWindowResult>& out,
+               std::string& deviceName);
+
+    [[nodiscard]] const std::string& lastError() const { return lastError_; }
+
+private:
+    TurboSearch turbo_;
+    std::string lastError_;
 };
 
 // CPU fallback sweep using the C++20 thread pool (no Vulkan required).

@@ -320,7 +320,10 @@ void RenderPage::onStartRender() {
 }
 
 void RenderPage::startRenderThread() {
-    // Keep the popup alive while the worker runs.
+    // Keep the popup alive while the worker runs: the detached thread's
+    // queueInMainThread callbacks capture `this`, and the completion
+    // callback releases the extra retain. The retain must be paired on
+    // every exit path below, including exceptions from scene building.
     this->retain();
 
     sim::MacroSequence macro;
@@ -332,7 +335,16 @@ void RenderPage::startRenderThread() {
         return;
     }
 
-    const fwa::vid::RenderScene scene = buildScene(macro);
+    fwa::vid::RenderScene scene;
+    try {
+        scene = buildScene(macro);
+    } catch (...) {
+        statusText_ = "failed to build render scene";
+        rendering_ = false;
+        rebuildLabels();
+        this->release();
+        return;
+    }
     const fwa::vid::Resolution res = resolution_;
     const fwa::vid::FrameRate fps = fps_;
     const fwa::vid::HitbordersMode mode = mode_;

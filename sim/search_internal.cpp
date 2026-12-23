@@ -8,6 +8,9 @@ namespace sim::search_internal {
 StateKey quantize(const Game& g) {
     const PlayerState& s = g.p1.s;
     StateKey k;
+    // Depth in the key: without it, at 6000 TPS ~19 consecutive steps
+    // quantize to the same state and the memo rejects the whole beam.
+    k.tick = g.tick;
     k.x = static_cast<int32_t>(std::lround(s.x));
     k.y = static_cast<int32_t>(std::floor(s.y / 2.0));
     k.vy = static_cast<int32_t>(std::floor(s.vy / 0.5));

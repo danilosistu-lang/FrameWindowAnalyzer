@@ -20,6 +20,7 @@ namespace sim::search_internal {
 // A quantized deduplication key: (round(x), floor(y/2), floor(yVel/0.5), mode,
 // onGround, gravity, mini, jumpBuffered, dash, triggerHash).
 struct StateKey {
+    uint64_t tick = 0;   // depth: only states at the same depth can collide
     int32_t  x = 0;      // round(player x)
     int32_t  y = 0;      // floor(y / 2)
     int32_t  vy = 0;     // floor(vy / 0.5)
@@ -28,14 +29,15 @@ struct StateKey {
     uint64_t triggerHash = 0;
 
     bool operator==(const StateKey& o) const noexcept {
-        return x == o.x && y == o.y && vy == o.vy && mode == o.mode &&
+        return tick == o.tick && x == o.x && y == o.y && vy == o.vy && mode == o.mode &&
                flags == o.flags && triggerHash == o.triggerHash;
     }
 };
 
 struct StateKeyHash {
     size_t operator()(const StateKey& k) const noexcept {
-        uint64_t h = static_cast<uint32_t>(k.x);
+        uint64_t h = k.tick;
+        h = h * 1000003ull ^ static_cast<uint32_t>(k.x);
         h = h * 1000003ull ^ static_cast<uint32_t>(k.y);
         h = h * 1000003ull ^ static_cast<uint32_t>(k.vy);
         h = h * 1000003ull ^ k.mode;

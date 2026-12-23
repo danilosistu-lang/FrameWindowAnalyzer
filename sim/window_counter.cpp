@@ -145,6 +145,30 @@ void parallelFor(size_t count, uint32_t threadCount, Fn&& fn) {
     for (auto& th : pool) th.join();
 }
 
+// Compose one event's held-state stream with its edge moved from
+// `origStep` to `shiftedStep`. `buttons` is the nominal per-tick held-state
+// array (toTickButtons), so the held state differs from nominal over the
+// whole interval between the two ticks, not just at the edges: shifting
+// later keeps the bit at !down for [origStep, shiftedStep), shifting
+// earlier sets it to `down` for [shiftedStep, origStep). Undoing only the
+// single nominal tick would re-press on the next tick and every window
+// would report the full sweep width.
+uint8_t applyShiftedEdge(uint8_t base, uint64_t t, int64_t origStep,
+                         int64_t shiftedStep, bool down, bool player2) {
+    const uint8_t mask = player2 ? 2u : 1u;
+    const int64_t tt = static_cast<int64_t>(t);
+    auto setBit = [&](uint8_t v, bool val) -> uint8_t {
+        return val ? static_cast<uint8_t>(v | mask)
+                   : static_cast<uint8_t>(v & ~mask);
+    };
+    if (shiftedStep < origStep && tt >= shiftedStep && tt < origStep) {
+        base = setBit(base, down);   // edge happened early
+    } else if (shiftedStep > origStep && tt >= origStep && tt < shiftedStep) {
+        base = setBit(base, !down);  // edge has not happened yet
+    }
+    return base;
+}
+
 // Simulate from a snapshot with one event's tick shifted by `delta`.
 // Returns true when the run survives `horizon` ticks past the shifted event.
 struct ShiftTrial {
@@ -154,8 +178,8 @@ struct ShiftTrial {
 
 ShiftTrial tryShift(const Game& snap, uint64_t snapTick,
                     const std::vector<uint8_t>& buttons,
-                    int64_t shiftedStep, bool down, bool player2,
-                    int64_t horizonTicks) {
+                    int64_t origStep, int64_t shiftedStep, bool down,
+                    bool player2, int64_t horizonTicks) {
     Game g = snap;
     ShiftTrial tr;
 
@@ -163,22 +187,12 @@ ShiftTrial tryShift(const Game& snap, uint64_t snapTick,
         std::max<int64_t>(static_cast<int64_t>(snapTick),
                           shiftedStep + std::max<int64_t>(horizonTicks, 1)));
 
-    uint8_t held = g.prevButtons;
-
     for (uint64_t t = snapTick; t < endTick; ++t) {
-        // Base buttons from the macro at this tick.
+        // Base buttons from the macro at this tick, with this event's edge
+        // moved from origStep to shiftedStep.
         uint8_t base = t < buttons.size() ? buttons[t] : (buttons.empty() ? 0u : buttons.back());
+        base = applyShiftedEdge(base, t, origStep, shiftedStep, down, player2);
 
-        // Compose the shifted edge into the button stream: if the edge was
-        // moved away from this tick, undo it; if moved to this tick, apply it.
-        if (static_cast<int64_t>(t) == shiftedStep) {
-            if (player2) base = down ? static_cast<uint8_t>(base | 2u)
-                                     : static_cast<uint8_t>(base & ~2u);
-            else         base = down ? static_cast<uint8_t>(base | 1u)
-                                     : static_cast<uint8_t>(base & ~1u);
-        }
-
-        (void)held;
         if (!stepTick(g, base)) {
             tr.survived = false;
             tr.deathTick = g.deathTick;
@@ -203,17 +217,40 @@ GameSnapshot snapshotBefore(const std::vector<GameSnapshot>& snaps, uint64_t ste
 
 // CBF sub-step refinement: test exact ticks (step + k/N) by splitting the tick
 // at alpha. Returns the survival mask over the candidate exact ticks.
-std::vector<uint8_t> refineCbf(const World& world, const GameSnapshot& snap,
+std::vector<uint8_t> refineCbf(const World& world,
+                               const std::vector<GameSnapshot>& snapshots,
                                const std::vector<uint8_t>& buttons,
                                int64_t eventStep, bool down, bool player2,
                                int64_t loTick, int64_t hiTick,
                                uint32_t subdivisions, int64_t horizonTicks) {
-    (void)eventStep;
+    (void)world;
     const uint32_t N = std::max<uint32_t>(subdivisions, 8);
     const int64_t spanTicks = hiTick - loTick + 1;
     std::vector<uint8_t> mask(static_cast<size_t>(std::max<int64_t>(spanTicks, 1)) * N, 0);
 
+    const uint8_t maskBit = player2 ? 2u : 1u;
+    auto setBit = [&](uint8_t v, bool val) -> uint8_t {
+        return val ? static_cast<uint8_t>(v | maskBit)
+                   : static_cast<uint8_t>(v & ~maskBit);
+    };
+    // Held state relative to a candidate edge at `candTick`: it differs
+    // from nominal over the whole interval between eventStep and candTick,
+    // not just at the two edge ticks.
+    auto heldAt = [&](uint64_t t, int64_t candTick) -> uint8_t {
+        uint8_t base = t < buttons.size() ? buttons[t] : (buttons.empty() ? 0u : buttons.back());
+        const int64_t tt = static_cast<int64_t>(t);
+        if (candTick < eventStep && tt >= candTick && tt < eventStep) {
+            base = setBit(base, down);
+        } else if (candTick > eventStep && tt >= eventStep && tt < candTick) {
+            base = setBit(base, !down);
+        }
+        return base;
+    };
+
     for (int64_t tick = loTick; tick <= hiTick; ++tick) {
+        // Snapshot at or before min(nominal, candidate) (see tryShift).
+        const GameSnapshot snap = snapshotBefore(
+            snapshots, static_cast<uint64_t>(std::min<int64_t>(eventStep, tick)));
         for (uint32_t k = 0; k < N; ++k) {
             const double alpha = static_cast<double>(k) / static_cast<double>(N);
             Game g = snap.game;
@@ -225,37 +262,79 @@ std::vector<uint8_t> refineCbf(const World& world, const GameSnapshot& snap,
 
             bool survived = true;
             for (uint64_t t = startTick; t < end; ++t) {
-                uint8_t prev = t < buttons.size() ? buttons[t] : (buttons.empty() ? 0u : buttons.back());
-
-                // Base next state: keep held state, apply shifted edge when due.
-                uint8_t next = prev;
                 if (static_cast<int64_t>(t) == tick) {
+                    // Pre-edge held state (bit cleared) -> post-edge state.
+                    const uint8_t prev = setBit(heldAt(t, tick), !down);
+                    const uint8_t next = setBit(heldAt(t, tick), down);
                     if (alpha > 0.0) {
-                        // Edge arrives mid-tick at alpha.
-                        if (player2) next = down ? static_cast<uint8_t>(next | 2u)
-                                                 : static_cast<uint8_t>(next & ~2u);
-                        else         next = down ? static_cast<uint8_t>(next | 1u)
-                                                 : static_cast<uint8_t>(next & ~1u);
                         stepTickSubstep(g, prev, next, alpha);
                     } else {
-                        if (player2) next = down ? static_cast<uint8_t>(next | 2u)
-                                                 : static_cast<uint8_t>(next & ~2u);
-                        else         next = down ? static_cast<uint8_t>(next | 1u)
-                                                 : static_cast<uint8_t>(next & ~1u);
                         stepTick(g, next);
                     }
                 } else {
-                    stepTick(g, prev);
+                    stepTick(g, heldAt(t, tick));
                 }
 
                 if (g.dead) { survived = false; break; }
                 if (g.completed) break;
             }
-            (void)world;
             mask[static_cast<size_t>(tick - loTick) * N + k] = survived ? 1u : 0u;
         }
     }
     return mask;
+}
+
+// Simulate a dependent pair with both edges moved to fractional ticks
+// (edgeA + fracA, edgeB + fracB). Each edge splits its tick at the given
+// fraction via stepTickSubstep; all other ticks use the interval-corrected
+// held state for both events. Returns false when the run dies within
+// `horizonSteps` past the later edge.
+bool pairSurvivesSubStep(const std::vector<GameSnapshot>& snapshots,
+                         const std::vector<uint8_t>& buttons,
+                         const MacroEvent& ea, const MacroEvent& eb,
+                         int64_t edgeA, double fracA, int64_t edgeB,
+                         double fracB, int64_t horizonSteps) {
+    if (edgeA == edgeB) return false;  // two edges in one tick: no split
+    const int64_t startStep = std::min({static_cast<int64_t>(ea.step), edgeA,
+                                        static_cast<int64_t>(eb.step), edgeB});
+    const GameSnapshot snap = snapshotBefore(
+        snapshots, static_cast<uint64_t>(std::max<int64_t>(startStep, 0)));
+    Game g = snap.game;
+    const int64_t lastEdge = std::max(edgeA, edgeB);
+    const uint64_t end = static_cast<uint64_t>(
+        std::max<int64_t>(static_cast<int64_t>(snap.tick), lastEdge + horizonSteps));
+
+    auto heldAt = [&](uint64_t t) -> uint8_t {
+        uint8_t base = t < buttons.size() ? buttons[t] : (buttons.empty() ? 0u : buttons.back());
+        base = applyShiftedEdge(base, t, static_cast<int64_t>(ea.step), edgeA, ea.down, ea.player2);
+        base = applyShiftedEdge(base, t, static_cast<int64_t>(eb.step), edgeB, eb.down, eb.player2);
+        return base;
+    };
+    auto setBitFor = [&](uint8_t v, bool down, bool player2) -> uint8_t {
+        const uint8_t mask = player2 ? 2u : 1u;
+        return down ? static_cast<uint8_t>(v | mask)
+                   : static_cast<uint8_t>(v & ~mask);
+    };
+
+    for (uint64_t t = snap.tick; t < end; ++t) {
+        if (static_cast<int64_t>(t) == edgeA && fracA > 0.0) {
+            const uint8_t prev = setBitFor(heldAt(t), !ea.down, ea.player2);
+            const uint8_t next = setBitFor(heldAt(t), ea.down, ea.player2);
+            stepTickSubstep(g, prev, next, fracA);
+        } else if (static_cast<int64_t>(t) == edgeB && fracB > 0.0) {
+            const uint8_t prev = setBitFor(heldAt(t), !eb.down, eb.player2);
+            const uint8_t next = setBitFor(heldAt(t), eb.down, eb.player2);
+            stepTickSubstep(g, prev, next, fracB);
+        } else {
+            uint8_t base = heldAt(t);
+            if (static_cast<int64_t>(t) == edgeA) base = setBitFor(base, ea.down, ea.player2);
+            if (static_cast<int64_t>(t) == edgeB) base = setBitFor(base, eb.down, eb.player2);
+            if (!stepTick(g, base)) return false;
+        }
+        if (g.dead) return false;
+        if (g.completed) return true;
+    }
+    return true;
 }
 
 } // namespace
@@ -336,7 +415,53 @@ WindowCountReport countFrameWindows(const World& world, const MacroSequence& mac
                    ? static_cast<double>(opts.maxWindowSweep) * tpsRatio
                    : static_cast<double>(opts.maxWindowSweep))));
     report.sweepTicks = W;
+    // Survival horizon past the shifted edge, in this tick domain: the
+    // sweep already scales with TPS, but the fixed +24 stock-tick tail
+    // must scale too or high-TPS trials end before the death arrives.
+    const int64_t horizonSteps =
+        static_cast<int64_t>(W) + std::lround(24.0 * tpsRatio);
     report.inputs.resize(m.events.size());
+
+    // GPU prefilter (optional, dependency-injected): classify every
+    // (event, shift) candidate once. Survivors and deaths adjacent to a
+    // survivor are CPU-verified below; everything else trusts the GPU.
+    // Any hook failure falls back to the plain CPU sweep.
+    const uint32_t gpuSlotCount = static_cast<uint32_t>(2 * W + 1);
+    std::vector<char> gpuSurvivedById;
+    bool useGpu = false;
+    if (opts.useVulkan && opts.gpuSweep) {
+        std::vector<GpuWindowCandidate> cands;
+        cands.reserve(m.events.size() * gpuSlotCount);
+        for (size_t i = 0; i < m.events.size(); ++i) {
+            const MacroEvent& e = m.events[i];
+            for (int32_t d = -W; d <= W; ++d) {
+                if (static_cast<int64_t>(e.step) + d < 0) continue;
+                GpuWindowCandidate c;
+                c.stepA = static_cast<int64_t>(e.step);
+                c.deltaA = d;
+                c.horizonTicks = horizonSteps;
+                c.down = e.down;
+                c.player2 = e.player2;
+                c.id = static_cast<uint32_t>(i) * gpuSlotCount +
+                       static_cast<uint32_t>(d + W);
+                cands.push_back(c);
+            }
+        }
+        std::vector<GpuWindowResult> gpuResults;
+        std::string deviceName;
+        if (!cands.empty() &&
+            opts.gpuSweep(base.snapshots, buttons, cands, gpuResults, deviceName) &&
+            gpuResults.size() == cands.size()) {
+            gpuSurvivedById.assign(m.events.size() * gpuSlotCount, 0);
+            for (const GpuWindowResult& r : gpuResults) {
+                if (r.id < gpuSurvivedById.size())
+                    gpuSurvivedById[r.id] = r.survived ? 1 : 0;
+            }
+            useGpu = true;
+            report.usedVulkanTurbo = true;
+            report.computeDeviceName = deviceName;
+        }
+    }
 
     if (onProgress) onProgress(0.1, "Sweeping frame windows");
 
@@ -356,8 +481,6 @@ WindowCountReport countFrameWindows(const World& world, const MacroSequence& mac
             w.playerY = base.trajectory[e.step].y;
         }
 
-        const GameSnapshot snap = snapshotBefore(base.snapshots, e.step);
-
         w.testedOffsetsMask.assign(static_cast<size_t>(2 * W + 1), 0u);
 
         int64_t earliest = -1;
@@ -367,9 +490,39 @@ WindowCountReport countFrameWindows(const World& world, const MacroSequence& mac
             const int64_t shifted = static_cast<int64_t>(e.step) + d;
             if (shifted < 0) continue;
 
-            ShiftTrial tr = tryShift(snap.game, snap.tick, buttons, shifted,
-                                     e.down, e.player2, W + 24);
-            const bool ok = tr.survived;
+            bool ok;
+            if (useGpu && opts.cpuBitExactVerify) {
+                // GPU survivor, or a death next to a survivor: re-verify
+                // bit-exactly on the CPU before trusting either verdict.
+                const uint32_t id = static_cast<uint32_t>(i) * gpuSlotCount +
+                                    static_cast<uint32_t>(d + W);
+                bool nearSurvivor = false;
+                if (d > -W && gpuSurvivedById[id - 1]) nearSurvivor = true;
+                if (d < W && gpuSurvivedById[id + 1]) nearSurvivor = true;
+                ok = gpuSurvivedById[id] != 0 || nearSurvivor;
+                if (ok) {
+                    const GameSnapshot snapShifted = snapshotBefore(
+                        base.snapshots,
+                        static_cast<uint64_t>(std::min<int64_t>(static_cast<int64_t>(e.step), shifted)));
+                    ok = tryShift(snapShifted.game, snapShifted.tick, buttons,
+                                   static_cast<int64_t>(e.step), shifted,
+                                   e.down, e.player2, horizonSteps).survived;
+                }
+            } else if (useGpu) {
+                ok = gpuSurvivedById[static_cast<uint32_t>(i) * gpuSlotCount +
+                                     static_cast<uint32_t>(d + W)] != 0;
+            } else {
+                // Snapshot at or before min(nominal, shifted): a snapshot
+                // taken at/after the nominal event already contains the
+                // nominal edge, and replaying from there would hide the
+                // shifted run's death entirely.
+                const GameSnapshot snapShifted = snapshotBefore(
+                    base.snapshots,
+                    static_cast<uint64_t>(std::min<int64_t>(static_cast<int64_t>(e.step), shifted)));
+                ok = tryShift(snapShifted.game, snapShifted.tick, buttons,
+                              static_cast<int64_t>(e.step), shifted,
+                              e.down, e.player2, horizonSteps).survived;
+            }
             w.testedOffsetsMask[static_cast<size_t>(d + W)] = ok ? 1u : 0u;
 
             if (ok) {
@@ -407,13 +560,12 @@ WindowCountReport countFrameWindows(const World& world, const MacroSequence& mac
         double cbfLo = static_cast<double>(earliest);
         double cbfHi = static_cast<double>(latest + 1);
 
-        if (opts.enableCbfRefinement &&
-            (w.frameWindowWidth <= 1 || true)) {
+        if (opts.enableCbfRefinement) {
             const int64_t lo = std::max<int64_t>(0, earliest - 1);
             const int64_t hi = latest + 1;
             const std::vector<uint8_t> mask = refineCbf(
-                world, snap, buttons, static_cast<int64_t>(e.step), e.down, e.player2,
-                lo, hi, opts.cbfSubdivisions, W + 24);
+                world, base.snapshots, buttons, static_cast<int64_t>(e.step),
+                e.down, e.player2, lo, hi, opts.cbfSubdivisions, horizonSteps);
 
             const uint32_t N = std::max<uint32_t>(opts.cbfSubdivisions, 8u);
             bool any = false;
@@ -521,9 +673,21 @@ WindowCountReport countFrameWindows(const World& world, const MacroSequence& mac
         }
         const std::vector<int32_t> deltas =
             optimizeChainOffsets(dr, report.inputs.size(), 8);
+        // Apply the consensus offset per input to every pair that touches
+        // it (previously the deltas were only averaged into a report
+        // field and never applied).
         int32_t globalCenter = 0;
         size_t counted = 0;
-        for (int32_t d : deltas) { globalCenter += d; ++counted; }
+        for (DependentPairInfo& info : report.pairs) {
+            if (info.indexA < deltas.size()) {
+                info.optimalDeltaA = deltas[info.indexA];
+                globalCenter += deltas[info.indexA]; ++counted;
+            }
+            if (info.indexB < deltas.size()) {
+                info.optimalDeltaB = deltas[info.indexB];
+                globalCenter += deltas[info.indexB]; ++counted;
+            }
+        }
         if (counted > 0) {
             report.chainOffsetTicks = static_cast<double>(globalCenter) /
                                       static_cast<double>(counted);
@@ -532,12 +696,43 @@ WindowCountReport countFrameWindows(const World& world, const MacroSequence& mac
     }
 
     if (opts.subStepPairRefinement) {
+        // Refine each pair's optimal offsets to sub-tick precision: scan
+        // the fractional part of each edge (the other edge held at its
+        // integer optimum) and report the centre of the valid range.
+        size_t refined = 0;
         for (DependentPairInfo& p : report.pairs) {
-            p.subStepRefined = true;
-            p.subStepDeltaA = static_cast<double>(p.optimalDeltaA);
-            p.subStepDeltaB = static_cast<double>(p.optimalDeltaB);
+            if (p.indexA >= m.events.size() || p.indexB >= m.events.size()) continue;
+            const MacroEvent& ea = m.events[p.indexA];
+            const MacroEvent& eb = m.events[p.indexB];
+            const int64_t edgeA = static_cast<int64_t>(ea.step) + p.optimalDeltaA;
+            const int64_t edgeB = static_cast<int64_t>(eb.step) + p.optimalDeltaB;
+            if (edgeA == edgeB) continue;
+
+            double loA = 0.0, hiA = 0.0, loB = 0.0, hiB = 0.0;
+            bool anyA = false, anyB = false;
+            for (uint32_t k = 0; k < 4; ++k) {
+                const double f = static_cast<double>(k) / 4.0;
+                if (pairSurvivesSubStep(base.snapshots, buttons, ea, eb,
+                                        edgeA, f, edgeB, 0.0, horizonSteps)) {
+                    if (!anyA || f < loA) loA = f;
+                    if (!anyA || f > hiA) hiA = f;
+                    anyA = true;
+                }
+                if (pairSurvivesSubStep(base.snapshots, buttons, ea, eb,
+                                        edgeA, 0.0, edgeB, f, horizonSteps)) {
+                    if (!anyB || f < loB) loB = f;
+                    if (!anyB || f > hiB) hiB = f;
+                    anyB = true;
+                }
+            }
+            if (anyA && anyB) {
+                p.subStepDeltaA = static_cast<double>(p.optimalDeltaA) + (loA + hiA) * 0.5;
+                p.subStepDeltaB = static_cast<double>(p.optimalDeltaB) + (loB + hiB) * 0.5;
+                p.subStepRefined = true;
+                ++refined;
+            }
         }
-        report.subStepRefinedPairs = !report.pairs.empty();
+        report.subStepRefinedPairs = refined > 0;
     }
 
     if (onProgress) onProgress(1.0, "Done");

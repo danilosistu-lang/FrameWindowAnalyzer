@@ -4,6 +4,7 @@
 #include "sim/tps.hpp"
 
 #include <Geode/Geode.hpp>
+#include <algorithm>
 #include <cstdio>
 
 namespace fwa {
@@ -48,24 +49,45 @@ const sim::NanPrecisionResult* SimPlanner::lastNanPrecision() const {
     return nan_.get();
 }
 
-void SimPlanner::setOnFinished(std::function<void()> cb) {
+SimPlanner::OnFinishedHandle SimPlanner::addOnFinished(std::function<void()> cb) {
+    auto sub = std::make_shared<OnFinishedSubscription>();
+    sub->cb = std::move(cb);
     std::lock_guard lock(stateMutex_);
-    onFinished_ = std::move(cb);
+    onFinishedCbs_.push_back(sub);
+    return sub;
+}
+
+void SimPlanner::removeOnFinished(OnFinishedHandle handle) {
+    if (!handle) return;
+    std::lock_guard lock(stateMutex_);
+    onFinishedCbs_.erase(
+        std::remove(onFinishedCbs_.begin(), onFinishedCbs_.end(), handle),
+        onFinishedCbs_.end());
 }
 
 void SimPlanner::publish(std::unique_ptr<sim::WindowCountReport> report,
                          std::unique_ptr<sim::MacroSequence> macro,
                          PlannerStage st, const std::string& line) {
-    std::function<void()> cb;
+    std::vector<OnFinishedHandle> cbs;
     {
         std::lock_guard lock(stateMutex_);
-        if (report) report_ = std::move(report);
-        if (macro) macro_ = std::move(macro);
+        if (st == PlannerStage::Failed) {
+            // A failed job invalidates the previous results; leaving them
+            // in place would present a stale report as if it were current.
+            report_.reset();
+            macro_.reset();
+            nan_.reset();
+        } else {
+            if (report) report_ = std::move(report);
+            if (macro) macro_ = std::move(macro);
+        }
         statusLine_ = line;
         stage_ = st;
-        cb = onFinished_;
+        cbs = onFinishedCbs_;
     }
-    if (cb) geode::queueInMainThread(cb);
+    for (auto& sub : cbs) {
+        if (sub && sub->cb) geode::queueInMainThread(sub->cb);
+    }
 }
 
 void SimPlanner::startCount(const sim::World& world, sim::MacroSequence macro,
@@ -77,16 +99,22 @@ void SimPlanner::startCount(const sim::World& world, sim::MacroSequence macro,
     worker_ = std::thread([this, world, macro, withPairs, useVulkan, quantizeTo240]() mutable {
         const Settings& s = Settings::get();
 
+        // Resolve options from the selected counting preset (the same path
+        // startSolve uses), then apply the per-call overrides.
         sim::WindowCountOptions opts;
-        opts.maxWindowSweep = s.maxWindowSweep();
-        opts.cbfSubdivisions = static_cast<uint32_t>(s.cbfSubdivisions());
-        opts.visualFps = s.visualFps();
+        s.applyTo(opts);
         opts.includeDependentPairs = withPairs && s.enableDependentPairs();
-        opts.maxPairGapTicks = static_cast<uint32_t>(s.maxPairGapTicks());
-        opts.threadCount = static_cast<uint32_t>(s.threadCount());
         opts.useVulkan = useVulkan && s.vulkanTurbo();
-        opts.preset = s.countingPreset();
         opts.quantizeTo240 = quantizeTo240;
+        if (opts.useVulkan) {
+            opts.gpuSweep = [this](const std::vector<sim::GameSnapshot>& snaps,
+                                  const std::vector<uint8_t>&,
+                                  const std::vector<sim::GpuWindowCandidate>& cands,
+                                  std::vector<sim::GpuWindowResult>& out,
+                                  std::string& deviceName) {
+                return gpuService_.sweep(world, snaps, cands, out, deviceName);
+            };
+        }
 
         stage_ = PlannerStage::CountingWindows;
 
@@ -185,6 +213,15 @@ void SimPlanner::startSolve(const sim::World& world, double searchTps) {
         stage_ = PlannerStage::CountingWindows;
         sim::WindowCountOptions wopts;
         s.applyTo(wopts);
+        if (wopts.useVulkan) {
+            wopts.gpuSweep = [this](const std::vector<sim::GameSnapshot>& snaps,
+                                    const std::vector<uint8_t>&,
+                                    const std::vector<sim::GpuWindowCandidate>& cands,
+                                    std::vector<sim::GpuWindowResult>& out,
+                                    std::string& deviceName) {
+                return gpuService_.sweep(world, snaps, cands, out, deviceName);
+            };
+        }
         sim::WindowCountReport rep = sim::countFrameWindows(world, solved, wopts,
             [this](double f, const std::string&) { progress_ = 0.7 + f * 0.3; });
 
@@ -203,8 +240,10 @@ void SimPlanner::startSolve(const sim::World& world, double searchTps) {
         std::snprintf(line, sizeof(line), "solved in %u layers | %u inputs | tightest %.3f ticks",
                       res.layersExpanded, rep.totalInputs, rep.minCbfWidthTicks);
 
+        // Publish the macro that was actually counted (the centred
+        // `solved`), not the raw search output in `res.macro`.
         publish(std::make_unique<sim::WindowCountReport>(std::move(rep)),
-                std::make_unique<sim::MacroSequence>(std::move(res.macro)),
+                std::make_unique<sim::MacroSequence>(std::move(solved)),
                 PlannerStage::Finished, line);
     });
 }

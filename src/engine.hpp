@@ -62,12 +62,17 @@ public:
     // Advance `steps` physics steps of the mirror at the active rate.
     void stepMirrorN(uint32_t steps);
 
-    // Safe mode isolates stats while the bot touches an attempt.
+    // Safe mode isolates stats while the bot touches an attempt: with no
+    // stats API to hook in this codebase, that means macro playback runs
+    // only in the mirror (never injecting buttons into the live layer)
+    // and the TPS physics override is refused. Turn it off to allow live
+    // injection.
     [[nodiscard]] bool safeModeActive() const;
     void setSafeModeOverride(bool on);
 
-    // Live co-pilot: searches one decision at a time.
-    void startLivePathfinder();
+    // Live co-pilot: searches one decision at a time. Returns false when
+    // there is no level to search (no PlayLayer or no gameplay objects).
+    bool startLivePathfinder();
     void stopLivePathfinder();
 
 private:
@@ -76,11 +81,20 @@ private:
 
     void rebuildWorld();
     void resyncMirror();
+    // Stop playback and release any injected buttons. Assumes mutex_ held.
+    void stopMacroLocked();
 
     PlayLayer* layer_ = nullptr;
     sim::World world_;
     sim::Game mirror_;
     sim::MacroSequence macro_;
+    // Cached held-state stream for playback, built once in loadMacro()
+    // (rebuilding it every frame made onGameTick allocate on the hot path).
+    std::vector<uint8_t> macroTicks_;
+    // Held state last injected into the live layer during playback. Edges
+    // are diffed against this so presses and releases are each injected
+    // exactly once, instead of re-pressing every tick and never releasing.
+    std::atomic<uint8_t> injectedButtons_{0};
 
     std::atomic<uint8_t> held_{0};
     std::atomic<bool> playing_{false};

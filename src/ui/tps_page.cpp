@@ -190,10 +190,8 @@ std::string TpsPage::guardrailText() const {
 }
 
 bool TpsPage::foreignBypassModLoaded() const {
-    // Mod-list APIs have moved between Geode versions, so the page does not
-    // query the loader directly. Instead, main.cpp sets this flag when it sees
-    // a known bypass/CBF mod is installed (checked once at mod load, where the
-    // dependency metadata is available) — see fwa::setForeignBypassDetected().
+    // Set once at mod load by main.cpp's $on_mod(Loaded) handler, which scans
+    // the installed mods for a bypass/CBF mod by name.
     return foreignBypassDetected;
 }
 

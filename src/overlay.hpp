@@ -43,9 +43,12 @@ private:
     cocos2d::CCDrawNode* worldNode_ = nullptr;
     cocos2d::CCNode* hudNode_ = nullptr;
 
+    // Owned copies: SimPlanner frees its reports on the next publish, so
+    // the raw pointers it hands out must never be read directly here.
     const sim::WindowCountReport* report_ = nullptr;
     const sim::NanPrecisionResult* nan_ = nullptr;
     std::vector<sim::WindowCountReport> ownedReport_;
+    std::vector<sim::NanPrecisionResult> ownedNan_;
 
     bool showTrajectory_ = true;
     bool showBrackets_ = true;
