@@ -32,12 +32,11 @@ SearchResult runSearch(const World& world, const MacroSequence* prefix,
     // Reject degenerate worlds up front. A world with no gameplay objects,
     // or whose end line (levelLength - 300, cameraZoom starts at 1.0 --
     // see step.cpp) is at/behind the start, is "completed" by the very
-    // first stepTick() with action 0. planToMacro() then emits a macro with
-    // 0 events and durationSeconds() == 0, so the caller reports a
-    // "solution with 0 inputs in 0 seconds" that never searched anything.
-    // That was the F2 symptom: the level-string halves were swapped, the
-    // header was parsed as a single decoration at (15,15), and
-    // levelLength became 315. Fail fast instead of faking a solve.
+    // first stepTick() with action 0. That was the F2 symptom: the
+    // level-string halves were swapped, the header was parsed as a single
+    // decoration at (15,15), and levelLength became 315. Fail fast instead
+    // of faking a solve. A valid world may instead complete after many
+    // no-input steps; planToMacro() preserves that timeline explicitly.
     bool hasGameplayObject = false;
     for (const sim::ObjectDef& o : world.objects) {
         if (o.kind != sim::ObjectKind::Decoration) { hasGameplayObject = true; break; }
@@ -238,6 +237,9 @@ SearchResult repairMacro(const World& world, const MacroSequence& broken,
             if (e.step + 1 <= fromTick) continue;
             merged.events.push_back(e);
         }
+        // The continuation owns the repaired timeline end; do not retain a
+        // stale end from the broken prefix.
+        merged.endStep = res.macro.endStep;
         merged.sourceFormat = MacroFormat::Unknown;
         std::sort(merged.events.begin(), merged.events.end(),
                   [](const MacroEvent& a, const MacroEvent& b) {

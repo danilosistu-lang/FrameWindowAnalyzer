@@ -3,8 +3,28 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace sim {
+
+namespace {
+
+// Convert an exclusive timeline end without losing real time when the macro
+// rate changes. Event sub-steps are handled separately below; an end is a
+// whole-step boundary, so round to the nearest representable step.
+uint64_t convertTimelineEnd(uint64_t step, double fromTps, double toTps) {
+    if (step == 0) return 0;
+    const long double scaled = static_cast<long double>(step) *
+                               sim::tps::clampTps(toTps) / sim::tps::clampTps(fromTps);
+    if (scaled <= 0.0L) return 0;
+    const long double rounded = std::floor(scaled + 0.5L);
+    const long double maxValue =
+        static_cast<long double>(std::numeric_limits<uint64_t>::max());
+    if (rounded >= maxValue) return std::numeric_limits<uint64_t>::max();
+    return static_cast<uint64_t>(rounded);
+}
+
+} // namespace
 
 // ---------------------------------------------------------------------------
 // MacroSequence TPS operations
@@ -63,6 +83,7 @@ void MacroSequence::rescaleToTps(double targetTps) {
     });
 
     events = std::move(out);
+    if (endStep) endStep = convertTimelineEnd(*endStep, fromTps, toTps);
     macroTps = toTps;
     nativeStepMapping = false;
 }
@@ -98,6 +119,7 @@ void MacroSequence::quantizeTo240() {
     });
 
     events = std::move(out);
+    if (endStep) endStep = convertTimelineEnd(*endStep, fromTps, sim::tps::kNativeTps);
     macroTps = sim::tps::kNativeTps;
     nativeStepMapping = false;
 }

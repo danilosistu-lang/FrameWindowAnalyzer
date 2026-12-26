@@ -736,6 +736,57 @@ int cmdSelfTest() {
             sim::SearchResult be = sim::searchPath(behind, opts);
             check(!be.ok, "search rejects a world whose end is behind the start");
         }
+
+        // A valid flat world can complete without any button transition. Keep
+        // that solution, but preserve its simulated timeline instead of
+        // collapsing it to an empty macro with a zero-second duration.
+        {
+            sim::World idleWorld;
+            idleWorld.header.startX = 0.0;
+            idleWorld.header.startY = 15.0;
+            idleWorld.header.startSpeed = 1;
+            idleWorld.header.levelLength = 1000.0;
+            sim::ObjectDef floor;
+            floor.id = 1;
+            floor.kind = sim::ObjectKind::Solid;
+            floor.x = 500.0f;
+            floor.y = -30.0f;
+            floor.w = 1000.0f;
+            floor.h = 60.0f;
+            idleWorld.objects.push_back(floor);
+            idleWorld.buildSpatialIndex();
+            idleWorld.buildGroupIndex();
+
+            sim::SearchOptions idleOpts;
+            idleOpts.beamWidth = 8;
+            idleOpts.maxTicks = 1000;
+            idleOpts.threads = 1;
+            sim::SearchResult idle = sim::searchPath(idleWorld, idleOpts);
+            check(idle.ok, "valid no-input world still solves");
+            check(idle.macro.events.empty(), "no-input solution remains event-free");
+            check(idle.macro.spanTicks() > 0, "no-input solution retains its timeline");
+            check(idle.macro.durationSeconds() > 0.0,
+                  "no-input solution has a nonzero duration");
+
+            if (idle.ok) {
+                sim::ReplayOptions ro;
+                ro.recordSnapshots = false;
+                ro.recordTrajectory = false;
+                sim::ReplayResult replay = sim::replayMacro(idleWorld, idle.macro, ro);
+                check(replay.completed && replay.finalTick == idle.macro.spanTicks(),
+                      "no-input macro replays for its recorded duration");
+            }
+
+            if (idle.ok && idle.macro.endStep) {
+                sim::MacroSequence highRate = idle.macro;
+                highRate.rescaleToTps(6000.0);
+                check(std::abs(highRate.durationSeconds() - idle.macro.durationSeconds()) < 1e-9,
+                      "no-input duration survives TPS rescaling");
+                highRate.quantizeTo240();
+                check(highRate.spanTicks() == idle.macro.spanTicks(),
+                      "no-input timeline survives quantization to 240 Hz");
+            }
+        }
     }
 
     // -----------------------------------------------------------------

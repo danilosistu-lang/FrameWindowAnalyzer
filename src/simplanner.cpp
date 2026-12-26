@@ -195,7 +195,7 @@ void SimPlanner::startSolve(const sim::World& world, double searchTps) {
             // active macro is what the auto-use setting controls.
             sim::RobustifyOptions ropts;
             sim::MacroSequence centered = sim::robustifyPlan(world, solved, ropts);
-            if (!centered.events.empty()) solved = std::move(centered);
+            if (!centered.empty()) solved = std::move(centered);
         }
 
         {

@@ -3,6 +3,7 @@
 // Unified macro intermediate representation for all supported bot formats.
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -60,6 +61,9 @@ struct MacroSequence {
     bool        nativeStepMapping = true;  // false once the macro was rescaled
     uint32_t    seed = 0;
     std::vector<MacroEvent> events;
+    // Exclusive end of the simulated timeline. Search results use this when a
+    // valid plan has no button transitions; event-only macros leave it unset.
+    std::optional<uint64_t> endStep;
 
     // ---- TPS operations -------------------------------------------------
     // Interpret the current step indices at a different rate without touching
@@ -77,9 +81,10 @@ struct MacroSequence {
     // and the fractional remainder becomes the sub-step offset of that tick.
     void quantizeTo240();
 
-    // Number of steps the macro spans at its own rate.
+    // Number of steps the macro spans at its own rate. An explicit end also
+    // preserves the timeline of a valid macro with no button transitions.
     [[nodiscard]] uint64_t spanTicks() const noexcept {
-        uint64_t last = 0;
+        uint64_t last = endStep.value_or(0);
         for (const MacroEvent& e : events) last = std::max(last, e.step);
         return last;
     }
@@ -92,9 +97,11 @@ struct MacroSequence {
     // plus optional sub-step arrival list per tick for CBF replay.
     std::vector<uint8_t> toTickButtons(uint64_t minTicks = 0) const;
 
-    void clear() { events.clear(); }
+    void clear() { events.clear(); endStep.reset(); }
     [[nodiscard]] size_t size() const noexcept { return events.size(); }
-    [[nodiscard]] bool empty() const noexcept { return events.empty(); }
+    [[nodiscard]] bool empty() const noexcept {
+        return events.empty() && !endStep.has_value();
+    }
 };
 
 } // namespace sim

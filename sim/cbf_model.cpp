@@ -161,8 +161,9 @@ ReplayResult replayMacroWithCbf(const World& w, const MacroSequence& macro,
     g.stepScale = sim::tps::stepScaleFor(tps);
     const uint64_t hardLimit = maxTicks ? maxTicks : 240ull * 60ull * 30ull;
 
-    // Bucket events by tick.
-    const uint64_t maxStep = macro.events.empty() ? 0 : macro.events.back().step;
+    // Bucket events by tick. Include an explicit timeline end even when there
+    // are no events, so an all-no-input macro retains its full duration.
+    const uint64_t maxStep = macro.spanTicks();
     std::vector<std::vector<const MacroEvent*>> byTick(maxStep + 2);
     for (const MacroEvent& e : macro.events) {
         if (e.step + 1 < byTick.size()) byTick[e.step].push_back(&e);
