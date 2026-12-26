@@ -205,7 +205,7 @@ void MainMenu::refreshStatus() {
         if (pathfinded) {
             std::snprintf(buf, sizeof(buf), "in-memory solve: %zu inputs",
                           SimPlanner::get().pathfindedInputCount());
-        } else if (!macroPath_.empty() && !macro_.events.empty()) {
+        } else if (!macroPath_.empty() && !macro_.empty()) {
             std::snprintf(buf, sizeof(buf), "%s | %s | %zu events",
                           std::filesystem::path(macroPath_).filename().string().c_str(),
                           sim::macroFormatName(macro_.sourceFormat),
@@ -301,7 +301,7 @@ void MainMenu::onCountPreset() {
     if (!e.attached()) return;
 
     sim::MacroSequence m = macro_;
-    if (m.events.empty()) {
+    if (m.empty()) {
         if (auto solve = SimPlanner::get().latestPathfindedMacro()) m = *solve;
     }
     // Preset propagation: startCount uses the settings-resolved options.
@@ -315,7 +315,7 @@ void MainMenu::onCount(bool withPairs) {
     if (!e.attached()) return;
 
     sim::MacroSequence m = macro_;
-    if (m.events.empty()) {
+    if (m.empty()) {
         m = sim::MacroSequence{};
         m.name = "live-run";
     }
@@ -331,7 +331,7 @@ void MainMenu::onSolve() {
 
 void MainMenu::onCenter() {
     Engine& e = Engine::get();
-    if (!e.attached() || macro_.events.empty()) return;
+    if (!e.attached() || macro_.empty()) return;
 
     sim::RobustifyOptions ro;
     ro.maxShiftTicks = 4;

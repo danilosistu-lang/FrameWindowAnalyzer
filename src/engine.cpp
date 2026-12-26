@@ -186,8 +186,7 @@ void Engine::loadMacro(sim::MacroSequence macro) {
     playAccumulator_.reset();
     // Cache the held-state stream once; onGameTick used to rebuild it on
     // every frame.
-    uint64_t maxStep = 0;
-    for (const sim::MacroEvent& e : macro_.events) maxStep = std::max(maxStep, e.step);
+    const uint64_t maxStep = macro_.spanTicks();
     macroTicks_ = macro_.toTickButtons(maxStep + 2);
     // The mirror must track the macro's own rate. Always reset (a native
     // macro must clear a previous bypass rate, not inherit it).
@@ -197,7 +196,7 @@ void Engine::loadMacro(sim::MacroSequence macro) {
 }
 
 void Engine::playMacro() {
-    if (macro_.events.empty()) return;
+    if (macro_.empty()) return;
     playing_ = true;
 }
 

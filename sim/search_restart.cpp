@@ -57,6 +57,14 @@ MacroSequence planToMacro(const Context& ctx, const std::vector<uint8_t>& plan,
         }
         p1 = np1; p2 = np2;
     }
+
+    // A plan can be valid without any button transition (for example, an
+    // all-no-input flat level). Keep its simulated end so the macro does not
+    // collapse to a zero-length, empty result. Ordinary macros retain their
+    // existing event-derived span.
+    if (m.events.empty() && !plan.empty()) {
+        m.endStep = startTick + static_cast<uint64_t>(plan.size());
+    }
     return m;
 }
 

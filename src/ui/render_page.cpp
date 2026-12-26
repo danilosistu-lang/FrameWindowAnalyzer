@@ -161,7 +161,7 @@ void RenderPage::refreshSources() {
                             SimPlanner::get().pathfindedBadge(), std::string{}});
     }
     const sim::MacroSequence* loaded = SimPlanner::get().lastMacro();
-    if (loaded && !loaded->events.empty()) {
+    if (loaded && !loaded->empty()) {
         sources_.push_back({MacroSource::CurrentlyLoaded,
                             "Currently Loaded (" + std::to_string(loaded->events.size()) +
                                 " inputs)",
@@ -239,7 +239,7 @@ bool RenderPage::resolveSelectedMacro(sim::MacroSequence& out) const {
         }
         case MacroSource::CurrentlyLoaded: {
             const auto* m = SimPlanner::get().lastMacro();
-            if (!m || m->events.empty()) return false;
+            if (!m || m->empty()) return false;
             out = *m;
             return true;
         }

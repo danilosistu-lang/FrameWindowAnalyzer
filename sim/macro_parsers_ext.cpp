@@ -5,8 +5,7 @@
 namespace sim {
 
 std::vector<uint8_t> MacroSequence::toTickButtons(uint64_t minTicks) const {
-    uint64_t lastStep = minTicks;
-    for (const MacroEvent& e : events) lastStep = std::max(lastStep, e.step);
+    const uint64_t lastStep = std::max(minTicks, spanTicks());
     std::vector<uint8_t> ticks(static_cast<size_t>(lastStep + 2), 0u);
     if (events.empty()) return ticks;
 
